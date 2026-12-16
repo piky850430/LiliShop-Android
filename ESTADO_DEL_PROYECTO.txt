@@ -1,0 +1,8 @@
+LILI SHOP — ESTADO DE LA ENTREGA
+Versión: prototipo Android 0.1
+Fecha: 14 de diciembre de 2026
+
+Incluido: proyecto Android nativo Kotlin; inventario local básico; cálculo de precio por costo y recargo; almacenamiento local.
+No incluido: APK compilado; servidor de administración; sincronización entre dispositivos; módulos operativos completos.
+
+Importante: no se afirma que esta versión esté probada en los teléfonos de Cuba. Antes de uso real se necesita compilar, instalar y probar. La sincronización y la arquitectura de servidor/cliente son el siguiente bloque de desarrollo.
