@@ -1,0 +1,1797 @@
+package com.lilishop.app
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.graphics.Typeface
+import android.graphics.Color
+import android.widget.ImageView
+import android.text.InputType
+import android.view.Gravity
+import android.widget.*
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
+import java.text.NumberFormat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class MainActivity : Activity() {
+
+    private val prefs by lazy {
+        getSharedPreferences("lili_shop_local", MODE_PRIVATE)
+    }
+
+    private lateinit var content: LinearLayout
+    private var currentUser: JSONObject? = null
+    private val salesCart = linkedMapOf<String, Int>()
+    private var posSearchQuery = ""
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val idleTimeout = Runnable {
+        val user = currentUser
+        if (user != null) {
+            logEvent(user.optString("username"), "Cierre automÃ¡tico por inactividad")
+            currentUser = null
+            salesCart.clear()
+            posSearchQuery = ""
+            showLogin()
+            toast("SesiÃ³n cerrada por inactividad.")
+        }
+    }
+
+    private val categories = listOf(
+        "Hombre", "Mujer", "NiÃ±os", "Ropa nueva",
+        "Segunda mano", "Belleza", "Accesorios",
+        "PerfumerÃ­a", "Zapatos", "Regalos",
+        "Hogar", "Otros"
+    )
+
+    companion object {
+        private const val USERS_KEY = "users_v2"
+        private const val PRODUCTS_KEY = "products"
+        private const val BATCHES_KEY = "purchase_batches"
+        private const val CUSTOM_CATEGORIES_KEY = "custom_product_categories"
+        private const val LOG_KEY = "access_log"
+        private const val SALES_KEY = "sales_records_v1"
+
+        private const val ADMIN = "ADMIN"
+        private const val WORKER = "WORKER"
+
+        private const val INVENTORY = "INVENTORY_VIEW"
+        private const val PRICE = "PRICE_VIEW"
+        private const val PRODUCT_CREATE = "PRODUCT_CREATE"
+        private const val SALES = "SALES"
+        private const val CASH = "CASH"
+        private const val COSTS = "COSTS"
+        private const val EXPENSES = "EXPENSES"
+        private const val INVESTMENTS = "INVESTMENTS"
+        private const val MARGINS = "MARGINS"
+        private const val PROFITS = "PROFITS"
+        private const val REPORTS = "REPORTS"
+        private const val EMPLOYEES = "EMPLOYEES"
+        private const val DISCOUNTS = "DISCOUNTS"
+        private const val PROMOTIONS = "PROMOTIONS"
+        private const val BACKUPS = "BACKUPS"
+        private const val ACCESS_LOG = "ACCESS_LOG"
+
+        private val permissionModules = listOf(
+            INVENTORY to "Inventario",
+            PRICE to "Precios de venta",
+            PRODUCT_CREATE to "Registrar y editar productos",
+            SALES to "Ventas y punto de venta",
+            CASH to "Caja y cierre de caja",
+            COSTS to "Costos de mercancÃ­a y pacas",
+            EXPENSES to "Gastos y pagos",
+            INVESTMENTS to "Inversiones",
+            MARGINS to "MÃ¡rgenes y recargos",
+            PROFITS to "Ganancias y resultados",
+            REPORTS to "Informes y estadÃ­sticas",
+            EMPLOYEES to "Empleados, salarios y comisiones",
+            DISCOUNTS to "Descuentos autorizados",
+            PROMOTIONS to "Promociones",
+            BACKUPS to "Copias de seguridad",
+            ACCESS_LOG to "Registro de actividad"
+        )
+
+        // Permisos que la administradora puede asignar a trabajadores.
+        // Los datos financieros sensibles y la ediciÃ³n de precios quedan reservados
+        // a la administradora principal o a una delegaciÃ³n temporal vigente.
+        private val workerPermissionModules = listOf(
+            INVENTORY to "Consultar inventario autorizado",
+            PRICE to "Consultar precios de venta",
+            SALES to "Punto de venta",
+            "MY_SALES" to "Mis ventas y comisiones",
+            DISCOUNTS to "Aplicar descuentos autorizados"
+        )
+
+        private const val ITERATIONS = 120_000
+        private const val MAX_ATTEMPTS = 5
+        private const val LOCK_TIME = 5 * 60 * 1000L
+        private const val IDLE_TIME = 10 * 60 * 1000L
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        migrateLegacyLocalDataIfNeeded()
+        showSplashScreen()
+    }
+
+    /**
+     * Migra cuentas de versiones anteriores que guardaban usuarios en
+     * SharedPreferences("lili_shop_data") con contraseÃ±as en texto plano.
+     * La contraseÃ±a se convierte inmediatamente a PBKDF2 con salt individual.
+     */
+    private fun migrateLegacyLocalDataIfNeeded() {
+        try {
+            val legacyPrefs = getSharedPreferences("lili_shop_data", MODE_PRIVATE)
+
+            // Cuentas: migraciÃ³n de contraseÃ±as antiguas en texto plano a PBKDF2.
+            if (!prefs.contains(USERS_KEY)) {
+                val legacyJson = legacyPrefs.getString("users", null)
+                if (!legacyJson.isNullOrBlank()) {
+                    val legacyUsers = JSONArray(legacyJson)
+                    val migratedUsers = JSONArray()
+                    for (i in 0 until legacyUsers.length()) {
+                        val old = legacyUsers.optJSONObject(i) ?: continue
+                        val username = old.optString("username").trim()
+                        val password = old.optString("password")
+                        if (username.length < 3 || password.isEmpty()) continue
+
+                        val oldRole = old.optString("role")
+                        val role = if (oldRole.equals("Administradora", true) ||
+                            oldRole.equals(ADMIN, true)) ADMIN else WORKER
+                        val permissions = JSONArray()
+                        val oldPermissions = old.optJSONArray("permissions") ?: JSONArray()
+                        for (j in 0 until oldPermissions.length()) {
+                            val permission = oldPermissions.optString(j)
+                            if (workerPermissionModules.any { it.first == permission }) {
+                                permissions.put(permission)
+                            }
+                        }
+                        val migrated = makeUser(
+                            username,
+                            old.optString("displayName", old.optString("name", username)),
+                            role,
+                            password,
+                            if (role == ADMIN) JSONArray() else permissions
+                        )
+                        migrated.put("active", old.optBoolean("active", true))
+                        migratedUsers.put(migrated)
+                    }
+                    if (migratedUsers.length() > 0) {
+                        saveUsers(migratedUsers)
+                        logEvent("sistema", "MigrÃ³ cuentas antiguas y protegiÃ³ sus contraseÃ±as")
+                    }
+                }
+            }
+
+            // Productos: conserva el inventario local previo sin sobrescribir datos nuevos.
+            if (!prefs.contains(PRODUCTS_KEY)) {
+                val legacyProducts = legacyPrefs.getString("products", null)
+                if (!legacyProducts.isNullOrBlank()) {
+                    val products = JSONArray(legacyProducts)
+                    for (i in 0 until products.length()) {
+                        val product = products.optJSONObject(i) ?: continue
+                        if (product.optString("id").isBlank()) {
+                            product.put("id", "PR-MIGRADO-$i-${System.currentTimeMillis()}")
+                        }
+                        if (!product.has("stock")) product.put("stock", 0)
+                        if (!product.has("code")) product.put("code", "")
+                        if (!product.has("lot")) product.put("lot", "")
+                        if (!product.has("stockMovements")) product.put("stockMovements", JSONArray())
+                    }
+                    prefs.edit().putString(PRODUCTS_KEY, products.toString()).apply()
+                }
+            }
+
+            // CategorÃ­as personalizadas: las categorÃ­as estÃ¡ndar ya estÃ¡n en el cÃ³digo.
+            if (!prefs.contains(CUSTOM_CATEGORIES_KEY)) {
+                val legacyCategories = legacyPrefs.getString("categories", null)
+                if (!legacyCategories.isNullOrBlank()) {
+                    val oldCategories = JSONArray(legacyCategories)
+                    val custom = JSONArray()
+                    for (i in 0 until oldCategories.length()) {
+                        val item = oldCategories.optJSONObject(i)
+                        val name = item?.optString("name") ?: oldCategories.optString(i)
+                        if (name.isNotBlank() && categories.none { it.equals(name, true) }) {
+                            custom.put(name)
+                        }
+                    }
+                    prefs.edit().putString(CUSTOM_CATEGORIES_KEY, custom.toString()).apply()
+                }
+            }
+        } catch (_: Exception) {
+            // La migraciÃ³n es conservadora: nunca elimina el almacenamiento anterior.
+        }
+    }
+
+    private fun showSplashScreen() {
+        val splash = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(24, 32, 24, 32)
+            setBackgroundColor(Color.WHITE)
+        }
+        val logo = ImageView(this).apply {
+            run {
+                val logoResourceId = context.resources.getIdentifier(
+                    "lili_shop_logo", "drawable", context.packageName
+                )
+                if (logoResourceId != 0) setImageResource(logoResourceId)
+            }
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            adjustViewBounds = true
+        }
+        splash.addView(logo, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+        splash.addView(TextView(this).apply {
+            text = "Cargando..."
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setTextColor(0xFF9C174F.toInt())
+            setPadding(0, 12, 0, 8)
+        })
+        setContentView(splash)
+        handler.postDelayed({
+            if (readUsers().length() == 0) showFirstAdminSetup() else showLogin()
+        }, 2000L)
+    }
+
+    private fun addBrandLogo() {
+        val logo = ImageView(this).apply {
+            run {
+                val logoResourceId = context.resources.getIdentifier(
+                    "lili_shop_logo", "drawable", context.packageName
+                )
+                if (logoResourceId != 0) setImageResource(logoResourceId)
+            }
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            adjustViewBounds = true
+            contentDescription = "Logotipo oficial de Lili Shop"
+            setPadding(8, 4, 8, 10)
+        }
+        content.addView(logo, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 190
+        ))
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        if (currentUser != null) {
+            expireDelegationIfNeeded(currentUser!!)
+            scheduleIdleTimeout()
+        }
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(idleTimeout)
+        super.onDestroy()
+    }
+
+    private fun scheduleIdleTimeout() {
+        handler.removeCallbacks(idleTimeout)
+        handler.postDelayed(idleTimeout, IDLE_TIME)
+    }
+
+    // --------------------------------------------------
+    // PANTALLAS GENERALES
+    // --------------------------------------------------
+
+    private fun baseScreen(title: String, subtitle: String = "") {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(22, 18, 22, 22)
+            setBackgroundColor(0xFFFFF8FB.toInt())
+        }
+
+        val scroll = ScrollView(this)
+
+        content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        content.addView(TextView(this).apply {
+            text = title
+            textSize = 29f
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(0xFF9C174F.toInt())
+            setPadding(0, 4, 0, 6)
+        })
+
+        if (subtitle.isNotBlank()) {
+            content.addView(TextView(this).apply {
+                text = subtitle
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(0xFF705B65.toInt())
+                setPadding(0, 0, 0, 18)
+            })
+        }
+
+        scroll.addView(content)
+        root.addView(scroll)
+        setContentView(root)
+    }
+
+    private fun field(
+        hintText: String,
+        password: Boolean = false,
+        decimal: Boolean = false
+    ) = EditText(this).apply {
+        hint = hintText
+        textSize = 16f
+        setSingleLine(true)
+
+        inputType = when {
+            password -> InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD
+            decimal -> InputType.TYPE_CLASS_NUMBER or
+                InputType.TYPE_NUMBER_FLAG_DECIMAL
+            else -> InputType.TYPE_CLASS_TEXT
+        }
+
+        setPadding(14, 10, 14, 10)
+    }
+
+    private fun label(value: String) = TextView(this).apply {
+        text = value
+        textSize = 13f
+        setTextColor(0xFF59434E.toInt())
+        setPadding(2, 8, 0, 2)
+    }
+
+    private fun section(value: String) = TextView(this).apply {
+        text = value
+        textSize = 20f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(0xFF9C174F.toInt())
+        setPadding(0, 18, 0, 8)
+    }
+
+    private fun note(value: String) = TextView(this).apply {
+        text = value
+        textSize = 14f
+        setTextColor(0xFF33242C.toInt())
+        setPadding(14, 12, 14, 12)
+        setBackgroundColor(0xFFF4E5EC.toInt())
+    }
+
+    private fun button(
+        value: String,
+        action: () -> Unit
+    ) = Button(this).apply {
+        text = value
+        isAllCaps = false
+        setOnClickListener { action() }
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    // --------------------------------------------------
+    // CONFIGURACIÃN INICIAL DE ADMINISTRADORA
+    // --------------------------------------------------
+
+    private fun showFirstAdminSetup() {
+        baseScreen(
+            "Lili Shop",
+            "ConfiguraciÃ³n inicial Â· Crear cuenta administradora"
+        )
+        addBrandLogo()
+        content.addView(section("Cuenta principal"))
+
+        val username = field("Nombre de usuario")
+        val password = field("ContraseÃ±a (mÃ­nimo 8 caracteres)", password = true)
+        val confirm = field("Repetir contraseÃ±a", password = true)
+
+        content.addView(label("Usuario"))
+        content.addView(username)
+        content.addView(label("ContraseÃ±a"))
+        content.addView(password)
+        content.addView(label("Confirmar contraseÃ±a"))
+        content.addView(confirm)
+
+        content.addView(button("Crear cuenta administradora") {
+            val u = username.text.toString().trim()
+            val p = password.text.toString()
+
+            if (u.length < 3 || !u.matches(Regex("[A-Za-z0-9._-]{3,32}"))) {
+                toast("El usuario debe tener entre 3 y 32 caracteres y usar solo letras, nÃºmeros, punto, guion o guion bajo.")
+                return@button
+            }
+
+            if (p.length < 8) {
+                toast("La contraseÃ±a debe tener al menos 8 caracteres.")
+                return@button
+            }
+
+            if (p != confirm.text.toString()) {
+                toast("Las contraseÃ±as no coinciden.")
+                return@button
+            }
+
+            val users = JSONArray()
+            users.put(
+                makeUser(
+                    u,
+                    "Administradora",
+                    ADMIN,
+                    p,
+                    JSONArray()
+                )
+            )
+
+            prefs.edit()
+                .putString(USERS_KEY, users.toString())
+                .apply()
+
+            currentUser = users.optJSONObject(0)
+            logEvent(u, "CreÃ³ la cuenta administradora")
+            showHome()
+        })
+
+        content.addView(note(
+            "Esta configuraciÃ³n se realiza una sola vez en este telÃ©fono. " +
+            "Guarda la contraseÃ±a en un lugar seguro."
+        ))
+    }
+
+    // --------------------------------------------------
+    // INICIO DE SESIÃN
+    // --------------------------------------------------
+
+    private fun showLogin() {
+        handler.removeCallbacks(idleTimeout)
+        currentUser = null
+
+        baseScreen("Lili Shop", "Inicio de sesiÃ³n")
+        addBrandLogo()
+        content.addView(section("Acceso a la aplicaciÃ³n"))
+
+        val username = field("Nombre de usuario")
+        val password = field("ContraseÃ±a", password = true)
+
+        content.addView(label("Usuario"))
+        content.addView(username)
+        content.addView(label("ContraseÃ±a"))
+        content.addView(password)
+
+        content.addView(button("Entrar") {
+            val u = username.text.toString().trim()
+            val p = password.text.toString()
+
+            if (u.isBlank() || p.isBlank()) {
+                toast("Escribe tu usuario y contraseÃ±a.")
+                return@button
+            }
+
+            val lockKey = lockKey(u)
+            val lockUntil = prefs.getLong(lockKey + "_until", 0L)
+
+            if (System.currentTimeMillis() < lockUntil) {
+                val remaining = (
+                    (lockUntil - System.currentTimeMillis()) / 60000L
+                ) + 1L
+
+                toast("Cuenta temporalmente bloqueada. Intenta en $remaining minuto(s).")
+                return@button
+            }
+
+            val users = readUsers()
+            var match: JSONObject? = null
+
+            for (i in 0 until users.length()) {
+                val item = users.optJSONObject(i) ?: continue
+
+                if (
+                    item.optString("username").equals(u, true) &&
+                    item.optBoolean("active", true) &&
+                    verifyPassword(
+                        p,
+                        item.optString("salt"),
+                        item.optString("passwordHash")
+                    )
+                ) {
+                    match = item
+                    break
+                }
+            }
+
+            if (match == null) {
+                val attempts = prefs.getInt(lockKey + "_attempts", 0) + 1
+
+                if (attempts >= MAX_ATTEMPTS) {
+                    prefs.edit()
+                        .putInt(lockKey + "_attempts", 0)
+                        .putLong(
+                            lockKey + "_until",
+                            System.currentTimeMillis() + LOCK_TIME
+                        )
+                        .apply()
+
+                    logEvent(u, "Bloqueo temporal por intentos fallidos")
+                    toast("Demasiados intentos. Cuenta bloqueada durante 5 minutos.")
+                } else {
+                    prefs.edit()
+                        .putInt(lockKey + "_attempts", attempts)
+                        .apply()
+
+                    logEvent(u, "Intento de acceso fallido")
+                    toast("Usuario o contraseÃ±a incorrectos. Intentos: $attempts de $MAX_ATTEMPTS.")
+                }
+
+                return@button
+            }
+
+            prefs.edit()
+                .remove(lockKey + "_attempts")
+                .remove(lockKey + "_until")
+                .apply()
+
+            currentUser = match
+            logEvent(u, "Inicio de sesiÃ³n")
+            showHome()
+        })
+
+        content.addView(note(
+            "Cada persona debe utilizar su propia cuenta. " +
+            "Si tu cuenta estÃ¡ bloqueada, solicita ayuda a la administradora."
+        ))
+    }
+
+    // --------------------------------------------------
+    // MENÃ SEGÃN EL TIPO DE CUENTA
+    // --------------------------------------------------
+
+    private fun showHome() {
+        val user = currentUser ?: run {
+            showLogin()
+            return
+        }
+        expireDelegationIfNeeded(user)
+
+        val ownerAdmin = user.optString("role") == ADMIN
+        val delegated = isTemporaryDelegateActive(user)
+        val storeManager = ownerAdmin || delegated
+        val displayName = user.optString("displayName", user.optString("username"))
+        val users = readUsers()
+        val products = readProducts()
+        var activeWorkers = 0
+        for (i in 0 until users.length()) {
+            val item = users.optJSONObject(i) ?: continue
+            if (item.optString("role") == WORKER && item.optBoolean("active", true)) activeWorkers++
+        }
+
+        baseScreen(
+            if (ownerAdmin) "Panel de administraciÃ³n" else if (delegated) "AdministraciÃ³n temporal" else "Panel de trabajadores",
+            "Bienvenido/a, $displayName Â· ${if (ownerAdmin) "Administradora" else if (delegated) "Encargada temporal" else "Trabajador/a"}"
+        )
+
+        if (storeManager) {
+            content.addView(note(if (delegated) {
+                "DelegaciÃ³n temporal activa hasta ${formatDateTime(user.optLong("temporaryAdminUntil"))}. Tus acciones quedan registradas. No puedes modificar permisos permanentes ni la cuenta principal."
+            } else {
+                "Acceso principal de administraciÃ³n de Lili Shop."
+            }))
+
+            content.addView(section("Resumen general"))
+            addDashboardCard("Productos registrados", products.length().toString(), "Abrir inventario") { showInventory() }
+            addDashboardCard("Trabajadores activos", activeWorkers.toString(), "Ver trabajadores") {
+                if (ownerAdmin) showWorkers()
+                else showModulePending("Trabajadores", "La encargada temporal puede consultar la operaciÃ³n, pero la creaciÃ³n de cuentas y los permisos permanentes siguen reservados a la administradora principal.")
+            }
+
+            content.addView(section("Productos e inventario"))
+            content.addView(button("Registrar producto") { showProductForm() })
+            content.addView(button("Consultar inventario y costos") { showInventory() })
+
+            content.addView(section("Ventas y caja"))
+            content.addView(button("Ventas y punto de venta") { showPointOfSale() })
+            content.addView(button("Historial de ventas") { showSalesHistory() })
+            content.addView(button("Caja y cierre de caja") {
+                showModulePending("Caja y cierre de caja", "AquÃ­ se implementarÃ¡n apertura, movimientos, arqueo y cierre de caja.")
+            })
+
+            content.addView(section("Finanzas y resultados"))
+            content.addView(button("Costos de mercancÃ­a y pacas") {
+                showModulePending("Costos de mercancÃ­a y pacas", "Se desarrollarÃ¡ la distribuciÃ³n de costos por lote y el historial de tasas de cambio.")
+            })
+            content.addView(button("Gastos y pagos") { showModulePending("Gastos y pagos", "Registro y clasificaciÃ³n de gastos, pagos y obligaciones de la tienda.") })
+            content.addView(button("Inversiones") { showModulePending("Inversiones", "Registro de aportes, compras de activos y recuperaciÃ³n de inversiones.") })
+            content.addView(button("MÃ¡rgenes y recargos") { showModulePending("MÃ¡rgenes y recargos", "CÃ¡lculo de mÃ¡rgenes y recargos por producto, categorÃ­a y lote.") })
+            content.addView(button("Ganancias y resultados") { showModulePending("Ganancias y resultados", "Resultados calculados a partir de ventas reales, costos y gastos registrados.") })
+            content.addView(button("Informes y estadÃ­sticas") { showModulePending("Informes y estadÃ­sticas", "Informes operativos y financieros basados en los datos reales de la tienda.") })
+
+            content.addView(section("Personal y control"))
+            if (ownerAdmin) content.addView(button("Trabajadores, permisos y delegaciones") { showWorkers() })
+            else content.addView(note("La delegaciÃ³n no permite crear cuentas ni conceder permisos permanentes."))
+            content.addView(button("Descuentos autorizados y promociones") { showModulePending("Descuentos y promociones", "ConfiguraciÃ³n de promociones, condiciones, vigencia y trabajadores autorizados.") })
+            content.addView(button("Copias de seguridad") { showModulePending("Copias de seguridad", "Respaldos cifrados y restauraciÃ³n se implementarÃ¡n en la etapa de seguridad.") })
+            content.addView(button("Registro de actividad") { showAccessLog() })
+        } else {
+            val assigned = user.optJSONArray("permissions") ?: JSONArray()
+            content.addView(section("Mis mÃ³dulos autorizados"))
+            var shown = 0
+            for ((key, moduleName) in workerPermissionModules) {
+                if (!contains(assigned, key)) continue
+                shown++
+                val implemented = key == INVENTORY || key == PRICE || key == SALES || key == "MY_SALES"
+                addDashboardCard(
+                    moduleName,
+                    if (implemented) "Disponible segÃºn los permisos de tu cuenta" else "Permiso asignado; funciÃ³n todavÃ­a en desarrollo",
+                    if (implemented) "Abrir mÃ³dulo" else "Consultar estado"
+                ) {
+                    when (key) {
+                        INVENTORY, PRICE -> showInventory()
+                        SALES -> showPointOfSale()
+                        "MY_SALES" -> showMySales()
+                        ACCESS_LOG -> showModulePending(moduleName, "El registro de actividad detallado estÃ¡ reservado a la administraciÃ³n.")
+                        else -> showModulePending(moduleName, "Este permiso estÃ¡ guardado en tu cuenta. La funciÃ³n se habilitarÃ¡ cuando su mÃ³dulo estÃ© implementado y probado.")
+                    }
+                }
+            }
+            if (shown == 0) {
+                content.addView(note("Tu cuenta todavÃ­a no tiene mÃ³dulos asignados. Solicita a la administradora que configure tus permisos."))
+            }
+            content.addView(note("Solo verÃ¡s los mÃ³dulos que la administradora haya autorizado para tu cuenta."))
+        }
+
+        content.addView(section("Mi cuenta"))
+        content.addView(button("Cambiar mi contraseÃ±a") { changeOwnPassword() })
+        content.addView(button("Cerrar sesiÃ³n") {
+            logEvent(user.optString("username"), "CerrÃ³ sesiÃ³n")
+            salesCart.clear()
+            posSearchQuery = ""
+            currentUser = null
+            handler.removeCallbacks(idleTimeout)
+            showLogin()
+        })
+        content.addView(note("Esta versiÃ³n todavÃ­a guarda los datos en este telÃ©fono. La sincronizaciÃ³n segura entre dispositivos se desarrollarÃ¡ en su etapa correspondiente."))
+        scheduleIdleTimeout()
+    }
+
+    private fun addDashboardCard(
+        title: String,
+        description: String,
+        actionLabel: String,
+        action: () -> Unit
+    ) {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16, 12, 16, 12)
+            setBackgroundColor(0xFFFFFFFF.toInt())
+        }
+        card.addView(TextView(this).apply {
+            text = title
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(0xFF9C174F.toInt())
+        })
+        card.addView(TextView(this).apply {
+            text = description
+            textSize = 14f
+            setTextColor(0xFF59434E.toInt())
+            setPadding(0, 6, 0, 4)
+        })
+        card.addView(button(actionLabel, action))
+        val params = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            bottomMargin = 12
+        }
+        content.addView(card, params)
+    }
+
+    private fun showModulePending(title: String, description: String) {
+        baseScreen(title, "MÃ³dulo previsto en el plan de desarrollo")
+        content.addView(note(description))
+        content.addView(note(
+            "Este acceso no muestra cifras inventadas ni datos de otros mÃ³dulos. " +
+            "Se activarÃ¡ cuando su tarea correspondiente estÃ© implementada y probada."
+        ))
+        content.addView(button("Volver al panel") { showHome() })
+    }
+
+    // --------------------------------------------------
+    // VENTAS Y PUNTO DE VENTA
+    // --------------------------------------------------
+
+    private fun readSales(): JSONArray = try {
+        JSONArray(prefs.getString(SALES_KEY, "[]"))
+    } catch (_: Exception) { JSONArray() }
+
+    private fun findProductIndex(products: JSONArray, id: String): Int =
+        (0 until products.length()).firstOrNull { products.optJSONObject(it)?.optString("id") == id } ?: -1
+
+    private fun showPointOfSale() {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!hasPermission(user, SALES)) { toast("Tu cuenta no tiene permiso para realizar ventas."); showHome(); return }
+        baseScreen("Punto de venta", "Selecciona productos, revisa el carrito y confirma el cobro")
+        val products = readProducts()
+        val available = (0 until products.length()).mapNotNull { products.optJSONObject(it) }
+            .filter { it.optInt("stock", 0) > 0 }
+            .filter { posSearchQuery.isBlank() || it.optString("name").contains(posSearchQuery, true) || it.optString("code").contains(posSearchQuery, true) }
+            .sortedBy { it.optString("name").lowercase(Locale.ROOT) }
+        val searchField = field("Buscar por nombre o cÃ³digo")
+        searchField.setText(posSearchQuery)
+        content.addView(searchField)
+        content.addView(button("Buscar") { posSearchQuery = searchField.text.toString().trim(); showPointOfSale() })
+        if (posSearchQuery.isNotBlank()) content.addView(button("Limpiar bÃºsqueda") { posSearchQuery = ""; showPointOfSale() })
+        content.addView(section("Productos disponibles"))
+        if (available.isEmpty()) content.addView(note("No hay productos con existencias disponibles."))
+        for (p in available) {
+            val id = p.optString("id")
+            content.addView(note("${p.optString("name")}\nCÃ³digo: ${p.optString("code").ifBlank { "Sin cÃ³digo" }} Â· ${p.optString("category")}\nExistencia: ${p.optInt("stock", 0)} Â· Precio: ${money(p.optDouble("price", 0.0))} USD"))
+            content.addView(button("AÃ±adir al carrito") {
+                val latest = readProducts(); val index = findProductIndex(latest, id)
+                if (index < 0) { toast("El producto ya no estÃ¡ disponible."); showPointOfSale(); return@button }
+                val stock = latest.optJSONObject(index)?.optInt("stock", 0) ?: 0
+                val next = (salesCart[id] ?: 0) + 1
+                if (next > stock) toast("No hay suficientes unidades disponibles.") else salesCart[id] = next
+                showPointOfSale()
+            })
+        }
+        content.addView(section("Carrito de compra"))
+        val latestProducts = readProducts()
+        var total = 0.0
+        if (salesCart.isEmpty()) content.addView(note("El carrito estÃ¡ vacÃ­o."))
+        else {
+            for (id in salesCart.keys.toList()) {
+                val index = findProductIndex(latestProducts, id)
+                val p = if (index >= 0) latestProducts.optJSONObject(index) else null
+                if (p == null) { salesCart.remove(id); continue }
+                val qty = salesCart[id] ?: 0
+                val lineTotal = p.optDouble("price", 0.0) * qty
+                total += lineTotal
+                content.addView(note("${p.optString("name")}\nCantidad: $qty Â· Importe: ${money(lineTotal)} USD"))
+                val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                actions.addView(button("â") { val n = (salesCart[id] ?: 0) - 1; if (n <= 0) salesCart.remove(id) else salesCart[id] = n; showPointOfSale() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                actions.addView(button("+") { val all = readProducts(); val ix = findProductIndex(all, id); val stock = if (ix >= 0) all.optJSONObject(ix)?.optInt("stock", 0) ?: 0 else 0; val n = (salesCart[id] ?: 0) + 1; if (n > stock) toast("No hay mÃ¡s unidades disponibles.") else salesCart[id] = n; showPointOfSale() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                actions.addView(button("Quitar") { salesCart.remove(id); showPointOfSale() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                content.addView(actions)
+            }
+            content.addView(note("TOTAL A COBRAR: ${money(total)} USD"))
+            content.addView(button("Confirmar venta y cobrar") { choosePaymentMethod() })
+            content.addView(button("Vaciar carrito") { salesCart.clear(); showPointOfSale() })
+        }
+        content.addView(button("Volver al panel") { salesCart.clear(); posSearchQuery = ""; showHome() })
+    }
+
+    private fun choosePaymentMethod() {
+        if (salesCart.isEmpty()) { toast("El carrito estÃ¡ vacÃ­o."); return }
+        val methods = arrayOf("Efectivo", "Transferencia", "Otro")
+        var selected = 0
+        AlertDialog.Builder(this).setTitle("MÃ©todo de pago")
+            .setSingleChoiceItems(methods, selected) { _, which -> selected = which }
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Confirmar cobro") { _, _ -> completeSale(methods[selected]) }.show()
+    }
+
+    private fun completeSale(paymentMethod: String) {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!hasPermission(user, SALES)) { toast("No tienes permiso para completar ventas."); return }
+        if (salesCart.isEmpty()) { toast("El carrito estÃ¡ vacÃ­o."); return }
+        val products = readProducts(); val sales = readSales(); val items = JSONArray()
+        val lines = salesCart.entries.toList()
+        for ((id, quantity) in lines) {
+            val index = findProductIndex(products, id)
+            val p = if (index >= 0) products.optJSONObject(index) else null
+            if (p == null || quantity <= 0 || p.optInt("stock", 0) < quantity) {
+                toast("Existencias insuficientes o producto no disponible. La venta no se guardÃ³."); showPointOfSale(); return
+            }
+        }
+        val now = System.currentTimeMillis(); val saleId = "V-$now-${(0..999).random()}"
+        var total = 0.0
+        for ((id, quantity) in lines) {
+            val index = findProductIndex(products, id); val p = products.optJSONObject(index) ?: continue
+            val unitPrice = p.optDouble("price", 0.0); val lineTotal = unitPrice * quantity; total += lineTotal
+            items.put(JSONObject().apply { put("productId", id); put("name", p.optString("name")); put("code", p.optString("code")); put("quantity", quantity); put("unitPrice", unitPrice); put("lineTotal", lineTotal) })
+            p.put("stock", p.optInt("stock", 0) - quantity)
+            val movements = p.optJSONArray("stockMovements") ?: JSONArray()
+            movements.put(JSONObject().apply { put("type", "SALE"); put("saleId", saleId); put("quantity", -quantity); put("timestamp", now); put("username", user.optString("username")) })
+            p.put("stockMovements", movements); p.put("updatedAt", now)
+        }
+        sales.put(JSONObject().apply {
+            put("id", saleId); put("timestamp", now); put("sellerUsername", user.optString("username"))
+            put("sellerName", user.optString("displayName", user.optString("username"))); put("items", items)
+            put("total", total); put("currency", "USD"); put("paymentMethod", paymentMethod); put("status", "COMPLETED")
+        })
+        // Persistir la venta y las existencias en una sola confirmaciÃ³n local.
+        val saved = prefs.edit().putString(PRODUCTS_KEY, products.toString()).putString(SALES_KEY, sales.toString()).commit()
+        if (!saved) { toast("No se pudo guardar la venta. No se confirmÃ³ el cobro."); return }
+        salesCart.clear(); logEvent(user.optString("username"), "CompletÃ³ venta $saleId por ${money(total)} USD mediante $paymentMethod")
+        AlertDialog.Builder(this).setTitle("Venta registrada")
+            .setMessage("NÃºmero: $saleId\nTotal: ${money(total)} USD\nPago: $paymentMethod\nVendedor: ${user.optString("displayName")}")
+            .setPositiveButton("Aceptar") { _, _ -> showHome() }.show()
+    }
+
+    private fun showSalesHistory() {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!isStoreManager(user)) { toast("El historial general estÃ¡ reservado a la administraciÃ³n."); showHome(); return }
+        baseScreen("Historial de ventas", "Ventas completadas registradas en este dispositivo")
+        val sales = readSales()
+        if (sales.length() == 0) content.addView(note("TodavÃ­a no hay ventas registradas."))
+        for (i in sales.length() - 1 downTo 0) {
+            val sale = sales.optJSONObject(i) ?: continue
+            val items = sale.optJSONArray("items") ?: JSONArray()
+            val names = (0 until items.length()).mapNotNull { j -> items.optJSONObject(j)?.let { "${it.optString("name")} x${it.optInt("quantity")}" } }.joinToString(", ")
+            content.addView(note("Venta: ${sale.optString("id")}\nFecha: ${formatDateTime(sale.optLong("timestamp"))}\nVendedor: ${sale.optString("sellerName")}\nTotal: ${money(sale.optDouble("total"))} ${sale.optString("currency", "USD")}\nPago: ${sale.optString("paymentMethod")}\nArtÃ­culos: $names"))
+        }
+        content.addView(button("Volver al panel") { showHome() })
+    }
+
+    private fun showMySales() {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!hasPermission(user, "MY_SALES")) { toast("No tienes permiso para consultar tus ventas."); showHome(); return }
+        baseScreen("Mis ventas y comisiones", "Solo se muestran las ventas de tu propia cuenta")
+        val sales = readSales(); var count = 0; var total = 0.0
+        for (i in 0 until sales.length()) { val sale = sales.optJSONObject(i) ?: continue; if (sale.optString("sellerUsername") == user.optString("username")) { count++; total += sale.optDouble("total", 0.0) } }
+        content.addView(note("Ventas completadas: $count\nImporte vendido: ${money(total)} USD\nComisiÃ³n: pendiente de configurar por la administradora."))
+        for (i in sales.length() - 1 downTo 0) {
+            val sale = sales.optJSONObject(i) ?: continue
+            if (sale.optString("sellerUsername") == user.optString("username")) content.addView(note("${sale.optString("id")} Â· ${formatDateTime(sale.optLong("timestamp"))}\nTotal: ${money(sale.optDouble("total"))} USD Â· ${sale.optString("paymentMethod")}"))
+        }
+        content.addView(button("Volver al panel") { showHome() })
+    }
+
+    // --------------------------------------------------
+    // GESTIÃN DE TRABAJADORES
+    // --------------------------------------------------
+
+    private fun showWorkers() {
+        if (!requireAdmin()) return
+
+        baseScreen("Trabajadores", "Cuentas, permisos individuales y delegaciÃ³n temporal")
+        content.addView(section("Crear trabajador"))
+
+        val display = field("Nombre del trabajador")
+        val username = field("Nombre de usuario")
+        val password = field("ContraseÃ±a inicial (mÃ­nimo 8 caracteres)", password = true)
+        content.addView(label("Nombre")); content.addView(display)
+        content.addView(label("Usuario")); content.addView(username)
+        content.addView(label("ContraseÃ±a inicial")); content.addView(password)
+        content.addView(note("Selecciona ahora los mÃ³dulos que tendrÃ¡ esta persona. Puedes modificarlos mÃ¡s adelante."))
+
+        val checks = linkedMapOf<String, CheckBox>()
+        for ((key, title) in workerPermissionModules) {
+            val check = CheckBox(this).apply { text = title; isChecked = key == INVENTORY || key == PRICE }
+            checks[key] = check
+            content.addView(check)
+        }
+
+        content.addView(button("Crear cuenta y guardar permisos") {
+            val name = display.text.toString().trim()
+            val userName = username.text.toString().trim()
+            val pass = password.text.toString()
+            if (name.isBlank() || !userName.matches(Regex("[A-Za-z0-9._-]{3,32}")) || pass.length < 8) {
+                toast("Revisa el nombre, el usuario y la contraseÃ±a. El usuario debe tener 3 a 32 caracteres vÃ¡lidos y la contraseÃ±a al menos 8 caracteres.")
+                return@button
+            }
+            val users = readUsers()
+            for (i in 0 until users.length()) {
+                if (users.optJSONObject(i)?.optString("username")?.equals(userName, true) == true) {
+                    toast("Ese nombre de usuario ya existe.")
+                    return@button
+                }
+            }
+            val permissions = JSONArray()
+            for ((key, check) in checks) if (check.isChecked) permissions.put(key)
+            val newWorker = makeUser(userName, name, WORKER, pass, permissions)
+            users.put(newWorker)
+            saveUsers(users)
+            logEvent(currentUser?.optString("username") ?: "", "CreÃ³ trabajador $userName con ${permissions.length()} permisos")
+            toast("Trabajador creado con ${permissions.length()} mÃ³dulos asignados.")
+            showWorkers()
+        })
+
+        content.addView(section("Cuentas existentes"))
+        val users = readUsers()
+        var count = 0
+        for (i in 0 until users.length()) {
+            val worker = users.optJSONObject(i) ?: continue
+            if (worker.optString("role") != WORKER) continue
+            count++
+            val active = worker.optBoolean("active", true)
+            val permissions = worker.optJSONArray("permissions") ?: JSONArray()
+            val selectedNames = permissionModules.filter { contains(permissions, it.first) }.map { it.second }
+            val until = worker.optLong("temporaryAdminUntil", 0L)
+            val delegated = active && until > System.currentTimeMillis()
+            val delegationText = if (delegated) "\nADMINISTRACIÃN TEMPORAL ACTIVA hasta ${formatDateTime(until)}" else ""
+            content.addView(note(
+                "${worker.optString("displayName")} Â· @${worker.optString("username")} Â· ${if (active) "Activo" else "Desactivado"}$delegationText\nMÃ³dulos (${selectedNames.size}): ${if (selectedNames.isEmpty()) "Ninguno" else selectedNames.joinToString(", ")}"
+            ))
+            content.addView(button(if (active) "Desactivar cuenta" else "Activar cuenta") {
+                worker.put("active", !active)
+                if (!active) worker.put("temporaryAdminUntil", 0L)
+                replaceUser(users, worker); saveUsers(users)
+                logEvent(currentUser?.optString("username") ?: "", "${if (active) "DesactivÃ³" else "ActivÃ³"} ${worker.optString("username")}")
+                showWorkers()
+            })
+            content.addView(button("Editar mÃ³dulos y permisos") { editPermissions(worker) })
+            content.addView(button("${if (delegated) "Revocar" else "Conceder"} administraciÃ³n temporal") {
+                if (delegated) revokeTemporaryAdministration(worker) else grantTemporaryAdministration(worker)
+            })
+            content.addView(button("Restablecer contraseÃ±a") { resetWorkerPassword(worker) })
+        }
+        if (count == 0) content.addView(note("TodavÃ­a no hay trabajadores registrados."))
+        content.addView(note("La administraciÃ³n temporal concede acceso a los mÃ³dulos operativos y financieros, pero no permite cambiar la cuenta principal ni concederse permisos permanentes. La revocaciÃ³n y el vencimiento se registran."))
+        content.addView(button("Volver al panel") { showHome() })
+    }
+
+    private fun editPermissions(worker: JSONObject) {
+        if (!requireAdmin()) return
+        val keys = workerPermissionModules.map { it.first }
+        val choices = workerPermissionModules.map { it.second }.toTypedArray()
+        val currentPermissions = worker.optJSONArray("permissions") ?: JSONArray()
+        val selected = BooleanArray(keys.size) { index -> contains(currentPermissions, keys[index]) }
+        AlertDialog.Builder(this)
+            .setTitle("MÃ³dulos de ${worker.optString("displayName")}")
+            .setMultiChoiceItems(choices, selected) { _, which, checked -> selected[which] = checked }
+            .setPositiveButton("Guardar permisos") { _, _ ->
+                val permissions = JSONArray()
+                for (i in keys.indices) if (selected[i]) permissions.put(keys[i])
+                worker.put("permissions", permissions)
+                val users = readUsers(); replaceUser(users, worker); saveUsers(users)
+                logEvent(currentUser?.optString("username") ?: "", "ActualizÃ³ mÃ³dulos de ${worker.optString("username")}")
+                toast("Permisos actualizados.")
+                showWorkers()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun grantTemporaryAdministration(worker: JSONObject) {
+        if (!requireAdmin()) return
+        if (!worker.optBoolean("active", true)) {
+            toast("Activa la cuenta antes de conceder una delegaciÃ³n.")
+            return
+        }
+        val hoursInput = field("DuraciÃ³n en horas (1 a 720)", decimal = false).apply { setText("24") }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(28, 8, 28, 0)
+            addView(note("La delegaciÃ³n comienza al confirmar y vence automÃ¡ticamente. Puedes revocarla antes de tiempo."))
+            addView(hoursInput)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Delegar administraciÃ³n de la tienda")
+            .setMessage("Trabajadora: ${worker.optString("displayName")}")
+            .setView(box)
+            .setPositiveButton("Activar delegaciÃ³n") { _, _ ->
+                val hours = hoursInput.text.toString().trim().toIntOrNull()
+                if (hours == null || hours !in 1..720) {
+                    toast("Indica una duraciÃ³n entre 1 y 720 horas.")
+                    return@setPositiveButton
+                }
+                val expiry = System.currentTimeMillis() + hours * 60L * 60L * 1000L
+                worker.put("temporaryAdminUntil", expiry)
+                val users = readUsers(); replaceUser(users, worker); saveUsers(users)
+                logEvent(currentUser?.optString("username") ?: "", "ConcediÃ³ administraciÃ³n temporal a ${worker.optString("username")} por $hours horas; vence ${formatDateTime(expiry)}")
+                toast("DelegaciÃ³n activada por $hours horas.")
+                showWorkers()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun revokeTemporaryAdministration(worker: JSONObject) {
+        if (!requireAdmin()) return
+        worker.put("temporaryAdminUntil", 0L)
+        val users = readUsers(); replaceUser(users, worker); saveUsers(users)
+        logEvent(currentUser?.optString("username") ?: "", "RevocÃ³ administraciÃ³n temporal de ${worker.optString("username")}")
+        toast("DelegaciÃ³n revocada.")
+        showWorkers()
+    }
+
+    private fun resetWorkerPassword(worker: JSONObject) {
+        if (!requireAdmin()) return
+
+        val newPassword = field("Nueva contraseÃ±a", password = true)
+        val confirm = field("Repetir contraseÃ±a", password = true)
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 8, 24, 0)
+            addView(newPassword)
+            addView(confirm)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Restablecer contraseÃ±a")
+            .setMessage("Cuenta: ${worker.optString("username")}")
+            .setView(layout)
+            .setPositiveButton("Guardar") { _, _ ->
+                val p = newPassword.text.toString()
+
+                if (p.length < 8 || p != confirm.text.toString()) {
+                    toast("La contraseÃ±a debe tener 8 caracteres y coincidir.")
+                    return@setPositiveButton
+                }
+
+                val replacement = makeUser(
+                    worker.optString("username"),
+                    worker.optString("displayName"),
+                    WORKER,
+                    p,
+                    worker.optJSONArray("permissions") ?: JSONArray()
+                )
+
+                replacement.put("active", worker.optBoolean("active", true))
+                replacement.put("temporaryAdminUntil", 0L)
+
+                val users = readUsers()
+                replaceUser(users, replacement)
+                saveUsers(users)
+
+                // Un restablecimiento autorizado tambiÃ©n libera un bloqueo local previo.
+                val key = lockKey(worker.optString("username"))
+                prefs.edit()
+                    .remove(key + "_attempts")
+                    .remove(key + "_until")
+                    .apply()
+
+                logEvent(
+                    currentUser?.optString("username") ?: "",
+                    "RestableciÃ³ contraseÃ±a de ${worker.optString("username")}"
+                )
+
+                toast("ContraseÃ±a restablecida.")
+                showWorkers()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    // --------------------------------------------------
+    // CAMBIO DE CONTRASEÃA PERSONAL
+    // --------------------------------------------------
+
+    private fun changeOwnPassword() {
+        val user = currentUser ?: return
+
+        val oldPassword = field("ContraseÃ±a actual", password = true)
+        val newPassword = field("Nueva contraseÃ±a", password = true)
+        val confirm = field("Repetir nueva contraseÃ±a", password = true)
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 8, 24, 0)
+            addView(oldPassword)
+            addView(newPassword)
+            addView(confirm)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Cambiar contraseÃ±a")
+            .setView(layout)
+            .setPositiveButton("Guardar") { _, _ ->
+                if (!verifyPassword(
+                    oldPassword.text.toString(),
+                    user.optString("salt"),
+                    user.optString("passwordHash")
+                )) {
+                    toast("La contraseÃ±a actual no es correcta.")
+                    return@setPositiveButton
+                }
+
+                val p = newPassword.text.toString()
+
+                if (p.length < 8 || p != confirm.text.toString()) {
+                    toast("La nueva contraseÃ±a debe tener 8 caracteres y coincidir.")
+                    return@setPositiveButton
+                }
+
+                val replacement = makeUser(
+                    user.optString("username"),
+                    user.optString("displayName"),
+                    user.optString("role"),
+                    p,
+                    user.optJSONArray("permissions") ?: JSONArray()
+                )
+
+                replacement.put("active", user.optBoolean("active", true))
+                replacement.put("temporaryAdminUntil", user.optLong("temporaryAdminUntil", 0L))
+
+                val users = readUsers()
+                replaceUser(users, replacement)
+                saveUsers(users)
+
+                currentUser = replacement
+
+                logEvent(
+                    user.optString("username"),
+                    "CambiÃ³ su contraseÃ±a"
+                )
+
+                toast("ContraseÃ±a actualizada.")
+                showHome()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    // --------------------------------------------------
+    // PRODUCTOS: SE CONSERVA LA CLAVE ORIGINAL
+    // --------------------------------------------------
+
+    private fun showProductForm(productId: String? = null) {
+        if (!requireStoreManager()) return
+
+        val products = readProducts()
+        var existingIndex = -1
+        var existing: JSONObject? = null
+        if (productId != null) {
+            for (i in 0 until products.length()) {
+                val item = products.optJSONObject(i) ?: continue
+                if (item.optString("id") == productId) {
+                    existingIndex = i
+                    existing = item
+                    break
+                }
+            }
+        }
+        val editing = existing != null
+        baseScreen(
+            if (editing) "Editar producto" else "Registrar producto",
+            "Datos de identificaciÃ³n y valoraciÃ³n en USD. La existencia se controla por entradas de mercancÃ­a."
+        )
+
+        val name = field("DescripciÃ³n del producto").apply { setText(existing?.optString("name") ?: "") }
+        val code = field("CÃ³digo interno o cÃ³digo de barras").apply { setText(existing?.optString("code") ?: "") }
+        val categoryItems = allProductCategories()
+        val category = spinner(categoryItems).apply {
+            val selected = categoryItems.indexOf(existing?.optString("category"))
+            if (selected >= 0) setSelection(selected)
+        }
+        val conditionItems = listOf("Nuevo", "Segunda mano")
+        val condition = spinner(conditionItems).apply {
+            val selected = conditionItems.indexOf(existing?.optString("condition"))
+            if (selected >= 0) setSelection(selected)
+        }
+        val lot = field("Paca o lote de procedencia (opcional)").apply { setText(existing?.optString("lot") ?: "") }
+        val quantity = field(if (editing) "Existencia actual (solo referencia)" else "Cantidad inicial de unidades", decimal = true).apply {
+            setText(if (editing) existing?.optInt("stock", 0).toString() else "0")
+            isEnabled = !editing
+        }
+        val cost = field("Costo unitario en USD", decimal = true).apply {
+            setText(if (editing) existing?.optDouble("cost", 0.0).toString() else "")
+        }
+        val markup = field("Recargo (%)", decimal = true).apply {
+            setText(existing?.optDouble("markup", 50.0)?.toString() ?: "50")
+        }
+        val preview = TextView(this).apply { textSize = 16f; setTextColor(0xFF7A1642.toInt()) }
+
+        content.addView(label("DescripciÃ³n")); content.addView(name)
+        content.addView(label("CÃ³digo / barras")); content.addView(code)
+        content.addView(label("CategorÃ­a")); content.addView(category)
+        content.addView(button("Crear una categorÃ­a personalizada") { showAddCategoryDialog() })
+        content.addView(label("Estado de la mercancÃ­a")); content.addView(condition)
+        content.addView(label("Paca o lote")); content.addView(lot)
+        if (!editing) {
+            content.addView(label("Cantidad inicial")); content.addView(quantity)
+        } else {
+            content.addView(note("Para aumentar o reducir existencias utiliza los movimientos de inventario. No cambies la cantidad desde la ficha del producto."))
+        }
+        content.addView(label("Costo unitario en USD")); content.addView(cost)
+        content.addView(label("Recargo (%)")); content.addView(markup)
+        content.addView(preview)
+
+        content.addView(button("Calcular precio de venta") {
+            val c = numberOrNull(cost.text.toString())
+            val m = numberOrNull(markup.text.toString())
+            if (c == null || m == null || c < 0 || m < 0) {
+                toast("Introduce un costo y recargo vÃ¡lidos."); return@button
+            }
+            preview.text = "Precio calculado: ${money(c * (1 + m / 100))} USD"
+        })
+
+        content.addView(button(if (editing) "Guardar cambios" else "Guardar producto") {
+            val productName = name.text.toString().trim()
+            val productCode = code.text.toString().trim()
+            val c = numberOrNull(cost.text.toString())
+            val m = numberOrNull(markup.text.toString())
+            val initialQty = numberOrNull(quantity.text.toString()) ?: 0.0
+            if (productName.isBlank() || c == null || m == null || !c.isFinite() || !m.isFinite() || !initialQty.isFinite() || c < 0 || m < 0 || initialQty < 0 || initialQty % 1.0 != 0.0) {
+                toast("Revisa la descripciÃ³n, cantidad, costo y recargo."); return@button
+            }
+            if (productCode.isNotBlank()) {
+                for (i in 0 until products.length()) {
+                    val other = products.optJSONObject(i) ?: continue
+                    if (other.optString("code").equals(productCode, true) && other.optString("id") != existing?.optString("id")) {
+                        toast("Ese cÃ³digo ya estÃ¡ asignado a otro producto."); return@button
+                    }
+                }
+            }
+            val saved = existing ?: JSONObject().apply {
+                put("id", "PR-${System.currentTimeMillis()}")
+                put("stock", initialQty.toInt())
+                put("stockMovements", JSONArray())
+                put("createdAt", System.currentTimeMillis())
+            }
+            saved.put("name", productName)
+            saved.put("code", productCode)
+            saved.put("category", category.selectedItem.toString())
+            saved.put("condition", condition.selectedItem.toString())
+            saved.put("lot", lot.text.toString().trim())
+            saved.put("cost", c)
+            saved.put("markup", m)
+            saved.put("price", c * (1 + m / 100))
+            saved.put("updatedAt", System.currentTimeMillis())
+            if (!editing && initialQty.toInt() > 0) {
+                val movements = saved.optJSONArray("stockMovements") ?: JSONArray()
+                movements.put(JSONObject().apply {
+                    put("type", "INITIAL")
+                    put("quantity", initialQty.toInt())
+                    put("totalCost", c * initialQty)
+                    put("unitCost", c)
+                    put("lot", lot.text.toString().trim())
+                    put("timestamp", System.currentTimeMillis())
+                })
+                saved.put("stockMovements", movements)
+            }
+            if (editing) products.put(existingIndex, saved) else products.put(saved)
+            saveProducts(products)
+            logEvent(currentUser?.optString("username") ?: "", if (editing) "EditÃ³ producto $productName" else "RegistrÃ³ producto $productName con existencia inicial ${initialQty.toInt()}")
+            toast(if (editing) "Producto actualizado." else "Producto registrado.")
+            showInventory()
+        })
+        content.addView(button("Volver al inventario") { showInventory() })
+    }
+
+    private fun showInventory() {
+        val user = currentUser ?: run { showLogin(); return }
+        val admin = isStoreManager(user)
+        val canViewInventory = admin || hasPermission(user, INVENTORY)
+        val canViewPrices = admin || hasPermission(user, PRICE)
+        // Costos, mÃ¡rgenes y valoraciÃ³n financiera nunca se muestran a trabajadores.
+        val canViewCosts = admin
+        val canViewMargins = admin
+        if (!canViewInventory && !canViewPrices) {
+            toast("No tienes permiso para consultar inventario ni precios."); showHome(); return
+        }
+        baseScreen(
+            if (canViewInventory) "Inventario" else "Consulta de precios",
+            when {
+                admin -> "Vista administrativa Â· Existencias, lotes y valoraciÃ³n"
+                canViewInventory && canViewPrices -> "Vista de trabajador Â· Inventario y precios autorizados"
+                canViewInventory -> "Vista de trabajador Â· Inventario sin precios"
+                else -> "Vista de trabajador Â· Solo precios de venta"
+            }
+        )
+        val products = readProducts()
+        var totalUnits = 0
+        var totalValue = 0.0
+        for (i in 0 until products.length()) {
+            val p = products.optJSONObject(i) ?: continue
+            val stock = p.optInt("stock", 0).coerceAtLeast(0)
+            totalUnits += stock
+            totalValue += stock * p.optDouble("cost", 0.0)
+        }
+        content.addView(note("Productos registrados: ${products.length()}\nUnidades disponibles: $totalUnits" + if (canViewCosts) "\nValor del inventario a costo: ${money(totalValue)} USD" else ""))
+        if (products.length() == 0) content.addView(note("TodavÃ­a no hay productos registrados."))
+        for (i in products.length() - 1 downTo 0) {
+            val p = products.optJSONObject(i) ?: continue
+            val details = buildString {
+                append(p.optString("name")); append("\n")
+                append("CÃ³digo: ").append(p.optString("code").ifBlank { "Sin cÃ³digo" }); append("\n")
+                append(p.optString("category")).append(" Â· ").append(p.optString("condition")); append("\n")
+                if (p.optString("lot").isNotBlank()) append("Paca/lote: ${p.optString("lot")}\n")
+                append("Existencia: ${p.optInt("stock", 0)} unidades")
+                if (canViewCosts) append("\nCosto unitario: ${money(p.optDouble("cost"))} USD")
+                if (canViewMargins) append("\nRecargo: ${money(p.optDouble("markup"))}%")
+                if (canViewPrices) append("\nPrecio de venta: ${money(p.optDouble("price"))} USD")
+            }
+            content.addView(note(details))
+            val id = p.optString("id")
+            if (admin && id.isNotBlank()) {
+                content.addView(button("AÃ±adir mercancÃ­a / actualizar costo") { showAddStock(id) })
+                content.addView(button("Editar ficha del producto") { showProductForm(id) })
+                content.addView(button("Ajustar existencia") { showStockAdjustment(id) })
+            }
+        }
+        if (admin) {
+            content.addView(button("Registrar producto nuevo") { showProductForm() })
+            content.addView(button("Registrar paca y distribuir su costo") { showBatchDistribution() })
+            content.addView(button("Historial de pacas") { showBatchHistory() })
+        }
+        content.addView(button("Volver al menÃº") { showHome() })
+    }
+
+    private fun showAddStock(productId: String) {
+        if (!requireStoreManager()) return
+        val products = readProducts()
+        val index = (0 until products.length()).firstOrNull { products.optJSONObject(it)?.optString("id") == productId } ?: run { showInventory(); return }
+        val p = products.optJSONObject(index) ?: run { showInventory(); return }
+        baseScreen("Entrada de mercancÃ­a", p.optString("name"))
+        val qty = field("Cantidad de unidades recibidas", decimal = true)
+        val batchCost = field("Costo total asignado a estas unidades en USD", decimal = true)
+        val lot = field("Paca o lote de procedencia").apply { setText(p.optString("lot")) }
+        val info = note("Existencia actual: ${p.optInt("stock", 0)} unidades\nCosto promedio actual: ${money(p.optDouble("cost"))} USD")
+        content.addView(info); content.addView(label("Cantidad recibida")); content.addView(qty)
+        content.addView(label("Costo total asignado a estas unidades")); content.addView(batchCost)
+        content.addView(note("Si compraste una paca con varios tipos de artÃ­culos, primero distribuye el costo total entre los productos. AquÃ­ se registra la parte del costo que corresponde a este producto; la aplicaciÃ³n obtiene el costo unitario."))
+        content.addView(label("Paca/lote")); content.addView(lot)
+        content.addView(button("Registrar entrada y recalcular costo promedio") {
+            val q = numberOrNull(qty.text.toString())
+            val totalBatchCost = numberOrNull(batchCost.text.toString())
+            val oldQty = p.optInt("stock", 0).coerceAtLeast(0)
+            val oldCost = p.optDouble("cost", 0.0)
+            if (q == null || totalBatchCost == null || !q.isFinite() || !totalBatchCost.isFinite() || q <= 0 || q % 1.0 != 0.0 || totalBatchCost < 0) {
+                toast("La cantidad debe ser un entero mayor que cero y el costo no puede ser negativo."); return@button
+            }
+            val newQty = q.toInt()
+            val newStock = oldQty + newQty
+            val incomingUnitCost = totalBatchCost / newQty
+            val averageCost = if (newStock == 0) incomingUnitCost else ((oldQty * oldCost) + totalBatchCost) / newStock
+            p.put("stock", newStock)
+            p.put("cost", averageCost)
+            val movements = p.optJSONArray("stockMovements") ?: JSONArray()
+            movements.put(JSONObject().apply {
+                put("type", "PURCHASE")
+                put("quantity", newQty)
+                put("totalCost", totalBatchCost)
+                put("unitCost", incomingUnitCost)
+                put("lot", lot.text.toString().trim())
+                put("timestamp", System.currentTimeMillis())
+            })
+            p.put("stockMovements", movements)
+            p.put("lot", lot.text.toString().trim())
+            p.put("price", averageCost * (1 + p.optDouble("markup", 50.0) / 100))
+            p.put("updatedAt", System.currentTimeMillis())
+            saveProducts(products)
+            logEvent(currentUser?.optString("username") ?: "", "Entrada de $newQty unidades de ${p.optString("name")}; costo promedio ${money(averageCost)} USD")
+            toast("Entrada registrada. Costo promedio actualizado.")
+            showInventory()
+        })
+        content.addView(button("Cancelar") { showInventory() })
+    }
+
+
+    private fun showBatchDistribution() {
+        if (!requireStoreManager()) return
+        val products = readProducts()
+        if (products.length() == 0) {
+            toast("Primero registra los productos que contiene la paca.")
+            showProductForm()
+            return
+        }
+        baseScreen("Registrar paca y distribuir costo", "El costo total se reparte segÃºn el valor relativo de los artÃ­culos. Si dejas el valor estimado en cero, se distribuye por unidades.")
+        val lot = field("CÃ³digo o nombre de la paca")
+        val totalCost = field("Costo total de compra de la paca en USD", decimal = true)
+        val transport = field("Transporte y otros costos adicionales en USD (opcional)", decimal = true).apply { setText("0") }
+        content.addView(label("IdentificaciÃ³n de la paca")); content.addView(lot)
+        content.addView(label("Costo de compra")); content.addView(totalCost)
+        content.addView(label("Costos adicionales")); content.addView(transport)
+        content.addView(note("Para cada producto indica cuÃ¡ntas unidades llegaron. El valor estimado unitario sirve para repartir proporcionalmente el costo: por ejemplo, un abrigo puede recibir mÃ¡s costo que una media. No es el precio de venta."))
+        data class Allocation(val product: JSONObject, val qty: EditText, val value: EditText)
+        val rows = mutableListOf<Allocation>()
+        for (i in 0 until products.length()) {
+            val product = products.optJSONObject(i) ?: continue
+            val rowTitle = label("${product.optString("name")} Â· ${product.optString("category")}")
+            val qty = field("Unidades recibidas", decimal = true).apply { setText("0") }
+            val value = field("Valor relativo estimado por unidad en USD", decimal = true).apply { setText("0") }
+            content.addView(rowTitle); content.addView(qty); content.addView(value)
+            rows.add(Allocation(product, qty, value))
+        }
+        content.addView(button("Distribuir costo y guardar paca") {
+            val lotId = lot.text.toString().trim()
+            val purchase = numberOrNull(totalCost.text.toString())
+            val extra = numberOrNull(transport.text.toString()) ?: 0.0
+            if (lotId.isBlank() || purchase == null || purchase <= 0.0 || extra < 0.0) {
+                toast("Indica el nombre de la paca y un costo de compra vÃ¡lido."); return@button
+            }
+            val parsed = rows.mapNotNull { r ->
+                val q = numberOrNull(r.qty.text.toString()) ?: 0.0
+                val v = numberOrNull(r.value.text.toString()) ?: 0.0
+                if (q < 0 || q % 1.0 != 0.0 || v < 0) null else Triple(r, q.toInt(), v)
+            }
+            if (parsed.size != rows.size || parsed.none { it.second > 0 } || parsed.any { it.second > 0 && it.third < 0 }) {
+                toast("Revisa cantidades y valores estimados. Debe existir al menos un artÃ­culo."); return@button
+            }
+            val totalUnits = parsed.sumOf { it.second }
+            val total = purchase + extra
+            // No mezclar valores relativos con unidades: usar un mÃ©todo uniforme.
+            val activeValues = parsed.filter { it.second > 0 }.map { it.third }
+            val hasRelativeValues = activeValues.any { it > 0.0 }
+            if (hasRelativeValues && activeValues.any { it <= 0.0 }) {
+                toast("Para repartir por valor, introduce un valor estimado positivo en cada producto con unidades. Si no los conoces, deja todos en cero para repartir por unidades."); return@button
+            }
+            val weights = parsed.map { (_, q, v) ->
+                if (q == 0) 0.0 else if (hasRelativeValues) q * v else q.toDouble()
+            }
+            val weightSum = weights.sum()
+            if (weightSum <= 0.0) { toast("No se pudo calcular la distribuciÃ³n."); return@button }
+            val batchId = "PAC-${System.currentTimeMillis()}"
+            val allocations = JSONArray()
+            parsed.forEachIndexed { idx, (r, q, _) ->
+                if (q <= 0) return@forEachIndexed
+                val product = r.product
+                val allocatedCost = total * weights[idx] / weightSum
+                val incomingUnit = allocatedCost / q
+                val oldQty = product.optInt("stock", 0).coerceAtLeast(0)
+                val oldCost = product.optDouble("cost", 0.0).coerceAtLeast(0.0)
+                val newQty = oldQty + q
+                val average = ((oldQty * oldCost) + allocatedCost) / newQty
+                product.put("stock", newQty); product.put("cost", average)
+                product.put("price", average * (1 + product.optDouble("markup", 50.0) / 100.0))
+                product.put("lot", lotId); product.put("updatedAt", System.currentTimeMillis())
+                val movements = product.optJSONArray("stockMovements") ?: JSONArray()
+                movements.put(JSONObject().apply {
+                    put("type", "BATCH_PURCHASE"); put("batchId", batchId); put("quantity", q)
+                    put("totalCost", allocatedCost); put("unitCost", incomingUnit); put("lot", lotId)
+                    put("timestamp", System.currentTimeMillis())
+                })
+                product.put("stockMovements", movements)
+                allocations.put(JSONObject().apply {
+                    put("productId", product.optString("id")); put("productName", product.optString("name"))
+                    put("quantity", q); put("allocatedCost", allocatedCost); put("unitCost", incomingUnit)
+                })
+            }
+            saveProducts(products)
+            val batches = try { JSONArray(prefs.getString(BATCHES_KEY, "[]")) } catch (_: Exception) { JSONArray() }
+            batches.put(JSONObject().apply {
+                put("id", batchId); put("lot", lotId); put("purchaseCost", purchase); put("extraCost", extra)
+                put("totalCost", total); put("totalUnits", totalUnits); put("allocations", allocations)
+                put("timestamp", System.currentTimeMillis()); put("createdBy", currentUser?.optString("username") ?: "")
+                put("allocationMethod", "VALOR_RELATIVO_O_UNIDADES")
+            })
+            prefs.edit().putString(BATCHES_KEY, batches.toString()).apply()
+            logEvent(currentUser?.optString("username") ?: "", "RegistrÃ³ paca $lotId por ${money(total)} USD y distribuyÃ³ costo entre $totalUnits unidades")
+            toast("Paca guardada. Costo distribuido y promedios actualizados.")
+            showInventory()
+        })
+        content.addView(button("Cancelar") { showInventory() })
+    }
+
+    private fun showBatchHistory() {
+        if (!requireStoreManager()) return
+        baseScreen("Historial de pacas", "Costos y distribuciÃ³n registrados por la administradora.")
+        val batches = try { JSONArray(prefs.getString(BATCHES_KEY, "[]")) } catch (_: Exception) { JSONArray() }
+        if (batches.length() == 0) content.addView(note("TodavÃ­a no hay pacas registradas con distribuciÃ³n automÃ¡tica."))
+        for (i in batches.length() - 1 downTo 0) {
+            val b = batches.optJSONObject(i) ?: continue
+            val date = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(b.optLong("timestamp")))
+            val details = StringBuilder("Paca: ${b.optString("lot")}\nFecha: $date\nCosto de compra: ${money(b.optDouble("purchaseCost"))} USD\nCostos adicionales: ${money(b.optDouble("extraCost"))} USD\nCosto total distribuido: ${money(b.optDouble("totalCost"))} USD\nUnidades: ${b.optInt("totalUnits")}\n\nDistribuciÃ³n:")
+            val allocations = b.optJSONArray("allocations") ?: JSONArray()
+            for (j in 0 until allocations.length()) {
+                val a = allocations.optJSONObject(j) ?: continue
+                details.append("\nâ¢ ${a.optString("productName")}: ${a.optInt("quantity")} unidades Â· ${money(a.optDouble("allocatedCost"))} USD Â· ${money(a.optDouble("unitCost"))} USD/unidad")
+            }
+            content.addView(note(details.toString()))
+        }
+        content.addView(button("Volver al inventario") { showInventory() })
+    }
+
+    private fun showStockAdjustment(productId: String) {
+        if (!requireStoreManager()) return
+        val products = readProducts()
+        val index = (0 until products.length()).firstOrNull { products.optJSONObject(it)?.optString("id") == productId } ?: run { showInventory(); return }
+        val p = products.optJSONObject(index) ?: run { showInventory(); return }
+        baseScreen("Ajustar existencia", p.optString("name"))
+        content.addView(note("Existencia actual: ${p.optInt("stock", 0)} unidades. Usa este ajuste para pÃ©rdidas, daÃ±os, conteos fÃ­sicos o correcciones justificadas."))
+        val newQty = field("Nueva cantidad real", decimal = true).apply { setText(p.optInt("stock", 0).toString()) }
+        val reason = field("Motivo obligatorio del ajuste")
+        content.addView(label("Cantidad comprobada")); content.addView(newQty)
+        content.addView(label("Motivo")); content.addView(reason)
+        content.addView(button("Guardar ajuste") {
+            val q = numberOrNull(newQty.text.toString())
+            val why = reason.text.toString().trim()
+            if (q == null || q < 0 || q % 1.0 != 0.0 || why.isBlank()) {
+                toast("Introduce una cantidad entera vÃ¡lida y explica el motivo."); return@button
+            }
+            val old = p.optInt("stock", 0)
+            p.put("stock", q.toInt()); p.put("updatedAt", System.currentTimeMillis())
+            saveProducts(products)
+            logEvent(currentUser?.optString("username") ?: "", "AjustÃ³ existencia de ${p.optString("name")}: $old a ${q.toInt()}. Motivo: $why")
+            toast("Ajuste guardado y registrado.")
+            showInventory()
+        })
+        content.addView(button("Cancelar") { showInventory() })
+    }
+
+    private fun allProductCategories(): List<String> = categories + readCustomCategories()
+
+    private fun readCustomCategories(): List<String> = try {
+        val array = JSONArray(prefs.getString(CUSTOM_CATEGORIES_KEY, "[]"))
+        (0 until array.length()).map { array.optString(it) }.filter { it.isNotBlank() }
+    } catch (_: Exception) { emptyList() }
+
+    private fun showAddCategoryDialog() {
+        if (!requireStoreManager()) return
+        val input = field("Nombre de la nueva categorÃ­a")
+        AlertDialog.Builder(this)
+            .setTitle("CategorÃ­a personalizada")
+            .setMessage("Ejemplos: Medias, SÃ¡banas, Abrigos.")
+            .setView(input)
+            .setPositiveButton("Guardar") { _, _ ->
+                val value = input.text.toString().trim()
+                if (value.isBlank()) { toast("Escribe un nombre."); return@setPositiveButton }
+                if (allProductCategories().any { it.equals(value, true) }) { toast("Esa categorÃ­a ya existe."); return@setPositiveButton }
+                val values = JSONArray()
+                readCustomCategories().forEach { values.put(it) }
+                values.put(value)
+                prefs.edit().putString(CUSTOM_CATEGORIES_KEY, values.toString()).apply()
+                logEvent(currentUser?.optString("username") ?: "", "CreÃ³ categorÃ­a de producto: $value")
+                toast("CategorÃ­a aÃ±adida. SelecciÃ³nala al registrar el producto.")
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    // --------------------------------------------------
+    // REGISTRO DE ACCESOS
+    // --------------------------------------------------
+
+    private fun showAccessLog() {
+        if (!requireStoreManager()) return
+
+        baseScreen(
+            "Registro de accesos",
+            "Actividad registrada en este telÃ©fono"
+        )
+
+        val logs = readLogs()
+
+        if (logs.length() == 0) {
+            content.addView(note("TodavÃ­a no hay actividad registrada."))
+        }
+
+        for (i in logs.length() - 1 downTo 0) {
+            val item = logs.optJSONObject(i) ?: continue
+
+            content.addView(note(
+                "${item.optString("time")}\n" +
+                "${item.optString("username")} Â· ${item.optString("action")}"
+            ))
+        }
+
+        content.addView(button("Volver al menÃº") {
+            showHome()
+        })
+    }
+
+    // --------------------------------------------------
+    // SEGURIDAD Y ALMACENAMIENTO
+    // --------------------------------------------------
+
+    private fun makeUser(
+        username: String,
+        display: String,
+        role: String,
+        password: String,
+        permissions: JSONArray
+    ): JSONObject {
+        val salt = ByteArray(16).also {
+            SecureRandom().nextBytes(it)
+        }
+
+        return JSONObject().apply {
+            put("username", username)
+            put("displayName", display)
+            put("role", role)
+            put("salt", salt.joinToString("") { b -> "%02x".format(b) })
+            put("passwordHash", hashPassword(password, salt))
+            put("active", true)
+            put("permissions", permissions)
+            put("createdAt", System.currentTimeMillis())
+        }
+    }
+
+    private fun hashPassword(password: String, salt: ByteArray): String {
+        val spec = PBEKeySpec(
+            password.toCharArray(),
+            salt,
+            ITERATIONS,
+            256
+        )
+
+        return try {
+            SecretKeyFactory
+                .getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(spec)
+                .encoded
+                .joinToString("") { b -> "%02x".format(b) }
+        } finally {
+            spec.clearPassword()
+        }
+    }
+
+    private fun verifyPassword(
+        password: String,
+        saltHex: String,
+        expected: String
+    ): Boolean = try {
+        val salt = saltHex.chunked(2)
+            .map { it.toInt(16).toByte() }
+            .toByteArray()
+
+        val actual = hashPassword(password, salt)
+
+        MessageDigest.isEqual(
+            actual.toByteArray(),
+            expected.toByteArray()
+        )
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun readUsers(): JSONArray =
+        try {
+            JSONArray(prefs.getString(USERS_KEY, "[]"))
+        } catch (_: Exception) {
+            JSONArray()
+        }
+
+    private fun saveUsers(users: JSONArray) {
+        prefs.edit()
+            .putString(USERS_KEY, users.toString())
+            .apply()
+    }
+
+    private fun readProducts(): JSONArray = try {
+        val products = JSONArray(prefs.getString(PRODUCTS_KEY, "[]"))
+        var migrated = false
+        for (i in 0 until products.length()) {
+            val product = products.optJSONObject(i) ?: continue
+            if (product.optString("id").isBlank()) {
+                product.put("id", "PR-LEGACY-$i-${product.optLong("createdAt", 0L)}")
+                migrated = true
+            }
+            if (!product.has("stock")) {
+                // Los productos antiguos no tenÃ­an control de unidades: no se inventa una existencia.
+                product.put("stock", 0)
+                migrated = true
+            }
+            if (!product.has("code")) { product.put("code", ""); migrated = true }
+            if (!product.has("lot")) { product.put("lot", ""); migrated = true }
+            if (!product.has("stockMovements")) { product.put("stockMovements", JSONArray()); migrated = true }
+        }
+        if (migrated) saveProducts(products)
+        products
+    } catch (_: Exception) {
+        JSONArray()
+    }
+
+    private fun saveProducts(products: JSONArray) {
+        prefs.edit().putString(PRODUCTS_KEY, products.toString()).apply()
+    }
+
+    private fun readLogs(): JSONArray =
+        try {
+            JSONArray(prefs.getString(LOG_KEY, "[]"))
+        } catch (_: Exception) {
+            JSONArray()
+        }
+
+    private fun replaceUser(users: JSONArray, updated: JSONObject) {
+        for (i in 0 until users.length()) {
+            if (
+                users.optJSONObject(i)?.optString("username")
+                    ?.equals(updated.optString("username"), true) == true
+            ) {
+                users.put(i, updated)
+                return
+            }
+        }
+    }
+
+    private fun hasPermission(
+        user: JSONObject,
+        permission: String
+    ): Boolean {
+        if (isStoreManager(user)) return true
+        if (permission == COSTS || permission == EXPENSES || permission == INVESTMENTS ||
+            permission == MARGINS || permission == PROFITS || permission == CASH ||
+            permission == EMPLOYEES || permission == BACKUPS || permission == ACCESS_LOG ||
+            permission == PRODUCT_CREATE) return false
+        return contains(user.optJSONArray("permissions") ?: JSONArray(), permission)
+    }
+
+    private fun isTemporaryDelegateActive(user: JSONObject): Boolean {
+        return user.optString("role") == WORKER &&
+            user.optBoolean("active", true) &&
+            user.optLong("temporaryAdminUntil", 0L) > System.currentTimeMillis()
+    }
+
+    private fun isStoreManager(user: JSONObject): Boolean =
+        user.optString("role") == ADMIN || isTemporaryDelegateActive(user)
+
+    private fun expireDelegationIfNeeded(user: JSONObject) {
+        val expiry = user.optLong("temporaryAdminUntil", 0L)
+        if (user.optString("role") == WORKER && expiry > 0L && expiry <= System.currentTimeMillis()) {
+            user.put("temporaryAdminUntil", 0L)
+            val users = readUsers(); replaceUser(users, user); saveUsers(users)
+            logEvent(user.optString("username"), "FinalizÃ³ automÃ¡ticamente la delegaciÃ³n temporal de administraciÃ³n")
+        }
+    }
+
+    private fun requireStoreManager(): Boolean {
+        val user = currentUser
+        if (user != null) expireDelegationIfNeeded(user)
+        val ok = user != null && isStoreManager(user)
+        if (!ok) toast("Esta funciÃ³n requiere autorizaciÃ³n administrativa vigente.")
+        return ok
+    }
+
+    private fun formatDateTime(timestamp: Long): String =
+        SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(timestamp))
+
+    private fun contains(array: JSONArray, value: String): Boolean {
+        for (i in 0 until array.length()) {
+            if (array.optString(i) == value) return true
+        }
+        return false
+    }
+
+    private fun requireAdmin(): Boolean {
+        val ok = currentUser?.optString("role") == ADMIN
+
+        if (!ok) {
+            toast("Esta funciÃ³n estÃ¡ reservada a la administradora.")
+        }
+
+        return ok
+    }
+
+    private fun lockKey(username: String): String {
+        // SHA-256 evita colisiones sencillas entre nombres de usuario distintos.
+        val normalized = username.trim().lowercase(Locale.ROOT)
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(normalized.toByteArray(Charsets.UTF_8))
+        val suffix = digest.joinToString("") { b -> "%02x".format(b) }
+        return "login_lock_$suffix"
+    }
+
+    private fun logEvent(username: String, action: String) {
+        val logs = readLogs()
+
+        logs.put(JSONObject().apply {
+            put("username", username)
+            put("action", action)
+            put(
+                "time",
+                SimpleDateFormat(
+                    "yyyy-MM-dd HH:mm:ss",
+                    Locale.getDefault()
+                ).format(Date())
+            )
+        })
+
+        while (logs.length() > 500) {
+            logs.remove(0)
+        }
+
+        prefs.edit()
+            .putString(LOG_KEY, logs.toString())
+            .apply()
+    }
+
+    private fun spinner(items: List<String>) = Spinner(this).apply {
+        adapter = ArrayAdapter(
+            this@MainActivity,
+            android.R.layout.simple_spinner_dropdown_item,
+            items
+        )
+    }
+
+    private fun numberOrNull(value: String): Double? =
+        value.trim().replace(',', '.').toDoubleOrNull()
+
+    private fun money(value: Double): String =
+        NumberFormat.getNumberInstance(Locale.US).apply {
+            minimumFractionDigits = 2
+            maximumFractionDigits = 2
+        }.format(value)
+}
