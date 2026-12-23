@@ -1,0 +1,2520 @@
+package com.lilishop.app
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.graphics.Typeface
+import android.graphics.Color
+import android.widget.ImageView
+import android.text.InputType
+import android.view.Gravity
+import android.widget.*
+import org.json.JSONArray
+import org.json.JSONObject
+import java.security.MessageDigest
+import java.security.SecureRandom
+import javax.crypto.SecretKeyFactory
+import javax.crypto.spec.PBEKeySpec
+import java.text.NumberFormat
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class MainActivity : Activity() {
+
+    private val prefs by lazy {
+        getSharedPreferences("lili_shop_local", MODE_PRIVATE)
+    }
+
+    private lateinit var content: LinearLayout
+    private var currentUser: JSONObject? = null
+    private val salesCart = linkedMapOf<String, Int>()
+    private var posSearchQuery = ""
+    private var selectedDiscountId = ""
+
+    private val handler = Handler(Looper.getMainLooper())
+    private val idleTimeout = Runnable {
+        val user = currentUser
+        if (user != null) {
+            logEvent(user.optString("username"), "Cierre automÃ¡tico por inactividad")
+            currentUser = null
+            salesCart.clear()
+            selectedDiscountId = ""
+            posSearchQuery = ""
+            showLogin()
+            toast("SesiÃ³n cerrada por inactividad.")
+        }
+    }
+
+    private val categories = listOf(
+        "Hombre", "Mujer", "NiÃ±os", "Ropa nueva",
+        "Segunda mano", "Belleza", "Accesorios",
+        "PerfumerÃ­a", "Zapatos", "Regalos",
+        "Hogar", "Otros"
+    )
+
+    companion object {
+        private const val USERS_KEY = "users_v2"
+        private const val PRODUCTS_KEY = "products"
+        private const val BATCHES_KEY = "purchase_batches"
+        private const val CUSTOM_CATEGORIES_KEY = "custom_product_categories"
+        private const val LOG_KEY = "access_log"
+        private const val SALES_KEY = "sales_records_v1"
+        private const val CASH_SESSIONS_KEY = "cash_sessions_v1"
+        private const val CASH_MOVEMENTS_KEY = "cash_movements_v1"
+        private const val DISCOUNT_RULES_KEY = "discount_rules_v1"
+        private const val FINANCE_RECORDS_KEY = "finance_records_v1"
+
+        private const val ADMIN = "ADMIN"
+        private const val WORKER = "WORKER"
+
+        private const val INVENTORY = "INVENTORY_VIEW"
+        private const val PRICE = "PRICE_VIEW"
+        private const val PRODUCT_CREATE = "PRODUCT_CREATE"
+        private const val SALES = "SALES"
+        private const val CASH = "CASH"
+        private const val COSTS = "COSTS"
+        private const val EXPENSES = "EXPENSES"
+        private const val INVESTMENTS = "INVESTMENTS"
+        private const val MARGINS = "MARGINS"
+        private const val PROFITS = "PROFITS"
+        private const val REPORTS = "REPORTS"
+        private const val EMPLOYEES = "EMPLOYEES"
+        private const val DISCOUNTS = "DISCOUNTS"
+        private const val PROMOTIONS = "PROMOTIONS"
+        private const val BACKUPS = "BACKUPS"
+        private const val ACCESS_LOG = "ACCESS_LOG"
+
+        private val permissionModules = listOf(
+            INVENTORY to "Inventario",
+            PRICE to "Precios de venta",
+            PRODUCT_CREATE to "Registrar y editar productos",
+            SALES to "Ventas y punto de venta",
+            CASH to "Caja y cierre de caja",
+            COSTS to "Costos de mercancÃ­a y pacas",
+            EXPENSES to "Gastos y pagos",
+            INVESTMENTS to "Inversiones",
+            MARGINS to "MÃ¡rgenes y recargos",
+            PROFITS to "Ganancias y resultados",
+            REPORTS to "Informes y estadÃ­sticas",
+            EMPLOYEES to "Empleados, salarios y comisiones",
+            DISCOUNTS to "Descuentos autorizados",
+            PROMOTIONS to "Promociones",
+            BACKUPS to "Copias de seguridad",
+            ACCESS_LOG to "Registro de actividad"
+        )
+
+        // Permisos que la administradora puede asignar a trabajadores.
+        // Los datos financieros sensibles y la ediciÃ³n de precios quedan reservados
+        // a la administradora principal o a una delegaciÃ³n temporal vigente.
+        private val workerPermissionModules = listOf(
+            INVENTORY to "Consultar inventario autorizado",
+            PRICE to "Consultar precios de venta",
+            SALES to "Punto de venta",
+            "MY_SALES" to "Mis ventas y comisiones",
+            DISCOUNTS to "Aplicar descuentos autorizados"
+        )
+
+        private const val ITERATIONS = 120_000
+        private const val MAX_ATTEMPTS = 5
+        private const val LOCK_TIME = 5 * 60 * 1000L
+        private const val IDLE_TIME = 10 * 60 * 1000L
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        migrateLegacyLocalDataIfNeeded()
+        showSplashScreen()
+    }
+
+    /**
+     * Migra cuentas de versiones anteriores que guardaban usuarios en
+     * SharedPreferences("lili_shop_data") con contraseÃ±as en texto plano.
+     * La contraseÃ±a se convierte inmediatamente a PBKDF2 con salt individual.
+     */
+    private fun migrateLegacyLocalDataIfNeeded() {
+        try {
+            val legacyPrefs = getSharedPreferences("lili_shop_data", MODE_PRIVATE)
+
+            // Cuentas: migraciÃ³n de contraseÃ±as antiguas en texto plano a PBKDF2.
+            if (!prefs.contains(USERS_KEY)) {
+                val legacyJson = legacyPrefs.getString("users", null)
+                if (!legacyJson.isNullOrBlank()) {
+                    val legacyUsers = JSONArray(legacyJson)
+                    val migratedUsers = JSONArray()
+                    for (i in 0 until legacyUsers.length()) {
+                        val old = legacyUsers.optJSONObject(i) ?: continue
+                        val username = old.optString("username").trim()
+                        val password = old.optString("password")
+                        if (username.length < 3 || password.isEmpty()) continue
+
+                        val oldRole = old.optString("role")
+                        val role = if (oldRole.equals("Administradora", true) ||
+                            oldRole.equals(ADMIN, true)) ADMIN else WORKER
+                        val permissions = JSONArray()
+                        val oldPermissions = old.optJSONArray("permissions") ?: JSONArray()
+                        for (j in 0 until oldPermissions.length()) {
+                            val permission = oldPermissions.optString(j)
+                            if (workerPermissionModules.any { it.first == permission }) {
+                                permissions.put(permission)
+                            }
+                        }
+                        val migrated = makeUser(
+                            username,
+                            old.optString("displayName", old.optString("name", username)),
+                            role,
+                            password,
+                            if (role == ADMIN) JSONArray() else permissions
+                        )
+                        migrated.put("active", old.optBoolean("active", true))
+                        migratedUsers.put(migrated)
+                    }
+                    if (migratedUsers.length() > 0) {
+                        saveUsers(migratedUsers)
+                        logEvent("sistema", "MigrÃ³ cuentas antiguas y protegiÃ³ sus contraseÃ±as")
+                    }
+                }
+            }
+
+            // Productos: conserva el inventario local previo sin sobrescribir datos nuevos.
+            if (!prefs.contains(PRODUCTS_KEY)) {
+                val legacyProducts = legacyPrefs.getString("products", null)
+                if (!legacyProducts.isNullOrBlank()) {
+                    val products = JSONArray(legacyProducts)
+                    for (i in 0 until products.length()) {
+                        val product = products.optJSONObject(i) ?: continue
+                        if (product.optString("id").isBlank()) {
+                            product.put("id", "PR-MIGRADO-$i-${System.currentTimeMillis()}")
+                        }
+                        if (!product.has("stock")) product.put("stock", 0)
+                        if (!product.has("code")) product.put("code", "")
+                        if (!product.has("lot")) product.put("lot", "")
+                        if (!product.has("stockMovements")) product.put("stockMovements", JSONArray())
+                    }
+                    prefs.edit().putString(PRODUCTS_KEY, products.toString()).apply()
+                }
+            }
+
+            // CategorÃ­as personalizadas: las categorÃ­as estÃ¡ndar ya estÃ¡n en el cÃ³digo.
+            if (!prefs.contains(CUSTOM_CATEGORIES_KEY)) {
+                val legacyCategories = legacyPrefs.getString("categories", null)
+                if (!legacyCategories.isNullOrBlank()) {
+                    val oldCategories = JSONArray(legacyCategories)
+                    val custom = JSONArray()
+                    for (i in 0 until oldCategories.length()) {
+                        val item = oldCategories.optJSONObject(i)
+                        val name = item?.optString("name") ?: oldCategories.optString(i)
+                        if (name.isNotBlank() && categories.none { it.equals(name, true) }) {
+                            custom.put(name)
+                        }
+                    }
+                    prefs.edit().putString(CUSTOM_CATEGORIES_KEY, custom.toString()).apply()
+                }
+            }
+        } catch (_: Exception) {
+            // La migraciÃ³n es conservadora: nunca elimina el almacenamiento anterior.
+        }
+    }
+
+    private fun showSplashScreen() {
+        val splash = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(24, 32, 24, 32)
+            setBackgroundColor(Color.WHITE)
+        }
+        val logo = ImageView(this).apply {
+            run {
+                val logoResourceId = context.resources.getIdentifier(
+                    "lili_shop_logo", "drawable", context.packageName
+                )
+                if (logoResourceId != 0) setImageResource(logoResourceId)
+            }
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            adjustViewBounds = true
+        }
+        splash.addView(logo, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ))
+        splash.addView(TextView(this).apply {
+            text = "Cargando..."
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setTextColor(0xFF9C174F.toInt())
+            setPadding(0, 12, 0, 8)
+        })
+        setContentView(splash)
+        handler.postDelayed({
+            if (readUsers().length() == 0) showFirstAdminSetup() else showLogin()
+        }, 2000L)
+    }
+
+    private fun addBrandLogo() {
+        val logo = ImageView(this).apply {
+            run {
+                val logoResourceId = context.resources.getIdentifier(
+                    "lili_shop_logo", "drawable", context.packageName
+                )
+                if (logoResourceId != 0) setImageResource(logoResourceId)
+            }
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            adjustViewBounds = true
+            contentDescription = "Logotipo oficial de Lili Shop"
+            setPadding(8, 4, 8, 10)
+        }
+        content.addView(logo, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 190
+        ))
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        if (currentUser != null) {
+            expireDelegationIfNeeded(currentUser!!)
+            scheduleIdleTimeout()
+        }
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(idleTimeout)
+        super.onDestroy()
+    }
+
+    private fun scheduleIdleTimeout() {
+        handler.removeCallbacks(idleTimeout)
+        handler.postDelayed(idleTimeout, IDLE_TIME)
+    }
+
+    // --------------------------------------------------
+    // PANTALLAS GENERALES
+    // --------------------------------------------------
+
+    private fun baseScreen(title: String, subtitle: String = "") {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(22, 18, 22, 22)
+            setBackgroundColor(0xFFFFF8FB.toInt())
+        }
+
+        val scroll = ScrollView(this)
+
+        content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        content.addView(TextView(this).apply {
+            text = title
+            textSize = 29f
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(0xFF9C174F.toInt())
+            setPadding(0, 4, 0, 6)
+        })
+
+        if (subtitle.isNotBlank()) {
+            content.addView(TextView(this).apply {
+                text = subtitle
+                textSize = 13f
+                gravity = Gravity.CENTER
+                setTextColor(0xFF705B65.toInt())
+                setPadding(0, 0, 0, 18)
+            })
+        }
+
+        scroll.addView(content)
+        root.addView(scroll)
+        setContentView(root)
+    }
+
+    private fun field(
+        hintText: String,
+        password: Boolean = false,
+        decimal: Boolean = false
+    ) = EditText(this).apply {
+        hint = hintText
+        textSize = 16f
+        setSingleLine(true)
+
+        inputType = when {
+            password -> InputType.TYPE_CLASS_TEXT or
+                InputType.TYPE_TEXT_VARIATION_PASSWORD
+            decimal -> InputType.TYPE_CLASS_NUMBER or
+                InputType.TYPE_NUMBER_FLAG_DECIMAL
+            else -> InputType.TYPE_CLASS_TEXT
+        }
+
+        setPadding(14, 10, 14, 10)
+    }
+
+    private fun label(value: String) = TextView(this).apply {
+        text = value
+        textSize = 13f
+        setTextColor(0xFF59434E.toInt())
+        setPadding(2, 8, 0, 2)
+    }
+
+    private fun section(value: String) = TextView(this).apply {
+        text = value
+        textSize = 20f
+        typeface = Typeface.DEFAULT_BOLD
+        setTextColor(0xFF9C174F.toInt())
+        setPadding(0, 18, 0, 8)
+    }
+
+    private fun note(value: String) = TextView(this).apply {
+        text = value
+        textSize = 14f
+        setTextColor(0xFF33242C.toInt())
+        setPadding(14, 12, 14, 12)
+        setBackgroundColor(0xFFF4E5EC.toInt())
+    }
+
+    private fun button(
+        value: String,
+        action: () -> Unit
+    ) = Button(this).apply {
+        text = value
+        isAllCaps = false
+        setOnClickListener { action() }
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
+    // --------------------------------------------------
+    // CONFIGURACIÃN INICIAL DE ADMINISTRADORA
+    // --------------------------------------------------
+
+    private fun showFirstAdminSetup() {
+        baseScreen(
+            "Lili Shop",
+            "ConfiguraciÃ³n inicial Â· Crear cuenta administradora"
+        )
+        addBrandLogo()
+        content.addView(section("Cuenta principal"))
+
+        val username = field("Nombre de usuario")
+        val password = field("ContraseÃ±a (mÃ­nimo 8 caracteres)", password = true)
+        val confirm = field("Repetir contraseÃ±a", password = true)
+
+        content.addView(label("Usuario"))
+        content.addView(username)
+        content.addView(label("ContraseÃ±a"))
+        content.addView(password)
+        content.addView(label("Confirmar contraseÃ±a"))
+        content.addView(confirm)
+
+        content.addView(button("Crear cuenta administradora") {
+            val u = username.text.toString().trim()
+            val p = password.text.toString()
+
+            if (u.length < 3 || !u.matches(Regex("[A-Za-z0-9._-]{3,32}"))) {
+                toast("El usuario debe tener entre 3 y 32 caracteres y usar solo letras, nÃºmeros, punto, guion o guion bajo.")
+                return@button
+            }
+
+            if (p.length < 8) {
+                toast("La contraseÃ±a debe tener al menos 8 caracteres.")
+                return@button
+            }
+
+            if (p != confirm.text.toString()) {
+                toast("Las contraseÃ±as no coinciden.")
+                return@button
+            }
+
+            val users = JSONArray()
+            users.put(
+                makeUser(
+                    u,
+                    "Administradora",
+                    ADMIN,
+                    p,
+                    JSONArray()
+                )
+            )
+
+            prefs.edit()
+                .putString(USERS_KEY, users.toString())
+                .apply()
+
+            currentUser = users.optJSONObject(0)
+            logEvent(u, "CreÃ³ la cuenta administradora")
+            showHome()
+        })
+
+        content.addView(note(
+            "Esta configuraciÃ³n se realiza una sola vez en este telÃ©fono. " +
+            "Guarda la contraseÃ±a en un lugar seguro."
+        ))
+    }
+
+    // --------------------------------------------------
+    // INICIO DE SESIÃN
+    // --------------------------------------------------
+
+    private fun showLogin() {
+        handler.removeCallbacks(idleTimeout)
+        currentUser = null
+
+        baseScreen("Lili Shop", "Inicio de sesiÃ³n")
+        addBrandLogo()
+        content.addView(section("Acceso a la aplicaciÃ³n"))
+
+        val username = field("Nombre de usuario")
+        val password = field("ContraseÃ±a", password = true)
+
+        content.addView(label("Usuario"))
+        content.addView(username)
+        content.addView(label("ContraseÃ±a"))
+        content.addView(password)
+
+        content.addView(button("Entrar") {
+            val u = username.text.toString().trim()
+            val p = password.text.toString()
+
+            if (u.isBlank() || p.isBlank()) {
+                toast("Escribe tu usuario y contraseÃ±a.")
+                return@button
+            }
+
+            val lockKey = lockKey(u)
+            val lockUntil = prefs.getLong(lockKey + "_until", 0L)
+
+            if (System.currentTimeMillis() < lockUntil) {
+                val remaining = (
+                    (lockUntil - System.currentTimeMillis()) / 60000L
+                ) + 1L
+
+                toast("Cuenta temporalmente bloqueada. Intenta en $remaining minuto(s).")
+                return@button
+            }
+
+            val users = readUsers()
+            var match: JSONObject? = null
+
+            for (i in 0 until users.length()) {
+                val item = users.optJSONObject(i) ?: continue
+
+                if (
+                    item.optString("username").equals(u, true) &&
+                    item.optBoolean("active", true) &&
+                    verifyPassword(
+                        p,
+                        item.optString("salt"),
+                        item.optString("passwordHash")
+                    )
+                ) {
+                    match = item
+                    break
+                }
+            }
+
+            if (match == null) {
+                val attempts = prefs.getInt(lockKey + "_attempts", 0) + 1
+
+                if (attempts >= MAX_ATTEMPTS) {
+                    prefs.edit()
+                        .putInt(lockKey + "_attempts", 0)
+                        .putLong(
+                            lockKey + "_until",
+                            System.currentTimeMillis() + LOCK_TIME
+                        )
+                        .apply()
+
+                    logEvent(u, "Bloqueo temporal por intentos fallidos")
+                    toast("Demasiados intentos. Cuenta bloqueada durante 5 minutos.")
+                } else {
+                    prefs.edit()
+                        .putInt(lockKey + "_attempts", attempts)
+                        .apply()
+
+                    logEvent(u, "Intento de acceso fallido")
+                    toast("Usuario o contraseÃ±a incorrectos. Intentos: $attempts de $MAX_ATTEMPTS.")
+                }
+
+                return@button
+            }
+
+            prefs.edit()
+                .remove(lockKey + "_attempts")
+                .remove(lockKey + "_until")
+                .apply()
+
+            currentUser = match
+            logEvent(u, "Inicio de sesiÃ³n")
+            showHome()
+        })
+
+        content.addView(note(
+            "Cada persona debe utilizar su propia cuenta. " +
+            "Si tu cuenta estÃ¡ bloqueada, solicita ayuda a la administradora."
+        ))
+    }
+
+    // --------------------------------------------------
+    // MENÃ SEGÃN EL TIPO DE CUENTA
+    // --------------------------------------------------
+
+    private fun showHome() {
+        val user = currentUser ?: run {
+            showLogin()
+            return
+        }
+        expireDelegationIfNeeded(user)
+
+        val ownerAdmin = user.optString("role") == ADMIN
+        val delegated = isTemporaryDelegateActive(user)
+        val storeManager = ownerAdmin || delegated
+        val displayName = user.optString("displayName", user.optString("username"))
+        val users = readUsers()
+        val products = readProducts()
+        var activeWorkers = 0
+        for (i in 0 until users.length()) {
+            val item = users.optJSONObject(i) ?: continue
+            if (item.optString("role") == WORKER && item.optBoolean("active", true)) activeWorkers++
+        }
+
+        baseScreen(
+            if (ownerAdmin) "Panel de administraciÃ³n" else if (delegated) "AdministraciÃ³n temporal" else "Panel de trabajadores",
+            "Bienvenido/a, $displayName Â· ${if (ownerAdmin) "Administradora" else if (delegated) "Encargada temporal" else "Trabajador/a"}"
+        )
+
+        if (storeManager) {
+            content.addView(note(if (delegated) {
+                "DelegaciÃ³n temporal activa hasta ${formatDateTime(user.optLong("temporaryAdminUntil"))}. Tus acciones quedan registradas. No puedes modificar permisos permanentes ni la cuenta principal."
+            } else {
+                "Acceso principal de administraciÃ³n de Lili Shop."
+            }))
+
+            content.addView(section("Resumen general"))
+            addDashboardCard("Productos registrados", products.length().toString(), "Abrir inventario") { showInventory() }
+            addDashboardCard("Trabajadores activos", activeWorkers.toString(), "Ver trabajadores") {
+                if (ownerAdmin) showWorkers()
+                else showModulePending("Trabajadores", "La encargada temporal puede consultar la operaciÃ³n, pero la creaciÃ³n de cuentas y los permisos permanentes siguen reservados a la administradora principal.")
+            }
+
+            content.addView(section("Productos e inventario"))
+            content.addView(button("Registrar producto") { showProductForm() })
+            content.addView(button("Consultar inventario y costos") { showInventory() })
+
+            content.addView(section("Ventas y caja"))
+            content.addView(button("Ventas y punto de venta") { showPointOfSale() })
+            content.addView(button("Historial de ventas") { showSalesHistory() })
+            content.addView(button("Caja y cierre de caja") { showCashManagement() })
+
+            content.addView(section("Finanzas y resultados"))
+            content.addView(button("Resumen econÃ³mico y ganancias") { showFinancialSummary() })
+            content.addView(button("Registrar gasto o pago") { showFinanceRecordForm("EXPENSE") })
+            content.addView(button("Registrar salario o comisiÃ³n pagada") { showFinanceRecordForm("PAYROLL") })
+            content.addView(button("Registrar pago de impuestos") { showFinanceRecordForm("TAX") })
+            content.addView(button("Registrar inversiÃ³n o aporte") { showFinanceRecordForm("INVESTMENT") })
+            content.addView(button("Historial financiero") { showFinanceHistory() })
+            content.addView(button("Costos de mercancÃ­a y pacas") {
+                showModulePending("Costos de mercancÃ­a y pacas", "La distribuciÃ³n de costos por lote y el historial de tasas de cambio se completarÃ¡n en la siguiente fase financiera.")
+            })
+            content.addView(button("MÃ¡rgenes y recargos") { showModulePending("MÃ¡rgenes y recargos", "Se calcularÃ¡n cuando estÃ©n completos los costos histÃ³ricos por lote.") })
+            content.addView(button("Informes y estadÃ­sticas") { showModulePending("Informes y estadÃ­sticas", "Los informes ampliados se desarrollarÃ¡n en la etapa de informes.") })
+
+            content.addView(section("Personal y control"))
+            if (ownerAdmin) content.addView(button("Trabajadores, permisos y delegaciones") { showWorkers() })
+            else content.addView(note("La delegaciÃ³n no permite crear cuentas ni conceder permisos permanentes."))
+            content.addView(button("Descuentos autorizados y promociones") { showDiscountManagement() })
+            content.addView(button("Copias de seguridad") { showModulePending("Copias de seguridad", "Respaldos cifrados y restauraciÃ³n se implementarÃ¡n en la etapa de seguridad.") })
+            content.addView(button("Registro de actividad") { showAccessLog() })
+        } else {
+            val assigned = user.optJSONArray("permissions") ?: JSONArray()
+            content.addView(section("Mis mÃ³dulos autorizados"))
+            var shown = 0
+            for ((key, moduleName) in workerPermissionModules) {
+                if (!contains(assigned, key)) continue
+                shown++
+                val implemented = key == INVENTORY || key == PRICE || key == SALES || key == "MY_SALES"
+                addDashboardCard(
+                    moduleName,
+                    if (implemented) "Disponible segÃºn los permisos de tu cuenta" else "Permiso asignado; funciÃ³n todavÃ­a en desarrollo",
+                    if (implemented) "Abrir mÃ³dulo" else "Consultar estado"
+                ) {
+                    when (key) {
+                        INVENTORY, PRICE -> showInventory()
+                        SALES -> showPointOfSale()
+                        "MY_SALES" -> showMySales()
+                        ACCESS_LOG -> showModulePending(moduleName, "El registro de actividad detallado estÃ¡ reservado a la administraciÃ³n.")
+                        else -> showModulePending(moduleName, "Este permiso estÃ¡ guardado en tu cuenta. La funciÃ³n se habilitarÃ¡ cuando su mÃ³dulo estÃ© implementado y probado.")
+                    }
+                }
+            }
+            if (shown == 0) {
+                content.addView(note("Tu cuenta todavÃ­a no tiene mÃ³dulos asignados. Solicita a la administradora que configure tus permisos."))
+            }
+            content.addView(note("Solo verÃ¡s los mÃ³dulos que la administradora haya autorizado para tu cuenta."))
+        }
+
+        content.addView(section("Mi cuenta"))
+        content.addView(button("Cambiar mi contraseÃ±a") { changeOwnPassword() })
+        content.addView(button("Cerrar sesiÃ³n") {
+            logEvent(user.optString("username"), "CerrÃ³ sesiÃ³n")
+            salesCart.clear()
+            selectedDiscountId = ""
+            posSearchQuery = ""
+            currentUser = null
+            handler.removeCallbacks(idleTimeout)
+            showLogin()
+        })
+        content.addView(note("Esta versiÃ³n todavÃ­a guarda los datos en este telÃ©fono. La sincronizaciÃ³n segura entre dispositivos se desarrollarÃ¡ en su etapa correspondiente."))
+        scheduleIdleTimeout()
+    }
+
+    private fun addDashboardCard(
+        title: String,
+        description: String,
+        actionLabel: String,
+        action: () -> Unit
+    ) {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16, 12, 16, 12)
+            setBackgroundColor(0xFFFFFFFF.toInt())
+        }
+        card.addView(TextView(this).apply {
+            text = title
+            textSize = 17f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(0xFF9C174F.toInt())
+        })
+        card.addView(TextView(this).apply {
+            text = description
+            textSize = 14f
+            setTextColor(0xFF59434E.toInt())
+            setPadding(0, 6, 0, 4)
+        })
+        card.addView(button(actionLabel, action))
+        val params = LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT
+        ).apply {
+            bottomMargin = 12
+        }
+        content.addView(card, params)
+    }
+
+    private fun showModulePending(title: String, description: String) {
+        baseScreen(title, "MÃ³dulo previsto en el plan de desarrollo")
+        content.addView(note(description))
+        content.addView(note(
+            "Este acceso no muestra cifras inventadas ni datos de otros mÃ³dulos. " +
+            "Se activarÃ¡ cuando su tarea correspondiente estÃ© implementada y probada."
+        ))
+        content.addView(button("Volver al panel") { showHome() })
+    }
+
+    // --------------------------------------------------
+    // VENTAS Y PUNTO DE VENTA
+    // --------------------------------------------------
+
+    private fun readSales(): JSONArray = try {
+        JSONArray(prefs.getString(SALES_KEY, "[]"))
+    } catch (_: Exception) { JSONArray() }
+
+    private fun findProductIndex(products: JSONArray, id: String): Int =
+        (0 until products.length()).firstOrNull { products.optJSONObject(it)?.optString("id") == id } ?: -1
+
+    private fun showPointOfSale() {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!hasPermission(user, SALES)) { toast("Tu cuenta no tiene permiso para realizar ventas."); showHome(); return }
+        baseScreen("Punto de venta", "Selecciona productos, revisa el carrito y confirma el cobro")
+        val products = readProducts()
+        val available = (0 until products.length()).mapNotNull { products.optJSONObject(it) }
+            .filter { it.optInt("stock", 0) > 0 }
+            .filter { posSearchQuery.isBlank() || it.optString("name").contains(posSearchQuery, true) || it.optString("code").contains(posSearchQuery, true) }
+            .sortedBy { it.optString("name").lowercase(Locale.ROOT) }
+        val searchField = field("Buscar por nombre o cÃ³digo")
+        searchField.setText(posSearchQuery)
+        content.addView(searchField)
+        content.addView(button("Buscar") { posSearchQuery = searchField.text.toString().trim(); showPointOfSale() })
+        if (posSearchQuery.isNotBlank()) content.addView(button("Limpiar bÃºsqueda") { posSearchQuery = ""; showPointOfSale() })
+        content.addView(section("Productos disponibles"))
+        if (available.isEmpty()) content.addView(note("No hay productos con existencias disponibles."))
+        for (p in available) {
+            val id = p.optString("id")
+            content.addView(note("${p.optString("name")}\nCÃ³digo: ${p.optString("code").ifBlank { "Sin cÃ³digo" }} Â· ${p.optString("category")}\nExistencia: ${p.optInt("stock", 0)} Â· Precio: ${money(p.optDouble("price", 0.0))} USD"))
+            content.addView(button("AÃ±adir al carrito") {
+                val latest = readProducts(); val index = findProductIndex(latest, id)
+                if (index < 0) { toast("El producto ya no estÃ¡ disponible."); showPointOfSale(); return@button }
+                val stock = latest.optJSONObject(index)?.optInt("stock", 0) ?: 0
+                val next = (salesCart[id] ?: 0) + 1
+                if (next > stock) toast("No hay suficientes unidades disponibles.") else salesCart[id] = next
+                showPointOfSale()
+            })
+        }
+        content.addView(section("Carrito de compra"))
+        val latestProducts = readProducts()
+        var total = 0.0
+        if (salesCart.isEmpty()) content.addView(note("El carrito estÃ¡ vacÃ­o."))
+        else {
+            for (id in salesCart.keys.toList()) {
+                val index = findProductIndex(latestProducts, id)
+                val p = if (index >= 0) latestProducts.optJSONObject(index) else null
+                if (p == null) { salesCart.remove(id); continue }
+                val qty = salesCart[id] ?: 0
+                val lineTotal = p.optDouble("price", 0.0) * qty
+                total += lineTotal
+                content.addView(note("${p.optString("name")}\nCantidad: $qty Â· Importe: ${money(lineTotal)} USD"))
+                val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                actions.addView(button("â") { val n = (salesCart[id] ?: 0) - 1; if (n <= 0) salesCart.remove(id) else salesCart[id] = n; showPointOfSale() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                actions.addView(button("+") { val all = readProducts(); val ix = findProductIndex(all, id); val stock = if (ix >= 0) all.optJSONObject(ix)?.optInt("stock", 0) ?: 0 else 0; val n = (salesCart[id] ?: 0) + 1; if (n > stock) toast("No hay mÃ¡s unidades disponibles.") else salesCart[id] = n; showPointOfSale() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                actions.addView(button("Quitar") { salesCart.remove(id); showPointOfSale() }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                content.addView(actions)
+            }
+            content.addView(note("TOTAL A COBRAR: ${money(total)} USD"))
+            content.addView(button("Confirmar venta y cobrar") { choosePaymentMethod() })
+            content.addView(button("Vaciar carrito") { salesCart.clear(); showPointOfSale() })
+        }
+        content.addView(button("Volver al panel") { salesCart.clear(); posSearchQuery = ""; showHome() })
+    }
+
+    private fun choosePaymentMethod() {
+        if (salesCart.isEmpty()) { toast("El carrito estÃ¡ vacÃ­o."); return }
+        val user = currentUser ?: run { showLogin(); return }
+        val rules = eligibleDiscountRules(user, salesCart, readProducts())
+        val labels = mutableListOf("Sin descuento")
+        val eligible = mutableListOf<JSONObject?>()
+        eligible.add(null)
+        for (i in 0 until rules.length()) {
+            val rule = rules.optJSONObject(i) ?: continue
+            labels.add("${rule.optString("name")} Â· ${discountValueLabel(rule)}")
+            eligible.add(rule)
+        }
+        var selected = 0
+        AlertDialog.Builder(this).setTitle("Descuento autorizado")
+            .setSingleChoiceItems(labels.toTypedArray(), 0) { _, which -> selected = which }
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Continuar") { _, _ ->
+                val chosen = eligible.getOrNull(selected)
+                selectedDiscountId = chosen?.optString("id").orEmpty()
+                choosePaymentMethodAfterDiscount(chosen)
+            }.show()
+    }
+
+    private fun choosePaymentMethodAfterDiscount(rule: JSONObject?) {
+        val methods = arrayOf("Efectivo", "Transferencia", "Otro")
+        var selected = 0
+        val preview = if (rule == null) "Sin descuento aplicado." else {
+            val calc = calculateDiscount(salesCart.entries.toList(), readProducts(), rule)
+            "PromociÃ³n: ${rule.optString("name")}\nSubtotal: ${money(calc.optDouble("subtotal"))} USD\nDescuento: ${money(calc.optDouble("discountAmount"))} USD\nTotal: ${money(calc.optDouble("total"))} USD"
+        }
+        AlertDialog.Builder(this).setTitle("MÃ©todo de pago")
+            .setMessage(preview)
+            .setSingleChoiceItems(methods, selected) { _, which -> selected = which }
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Confirmar cobro") { _, _ -> completeSale(methods[selected], rule) }.show()
+    }
+
+    private fun completeSale(paymentMethod: String, discountRule: JSONObject? = null) {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!hasPermission(user, SALES)) { toast("No tienes permiso para completar ventas."); return }
+        if (salesCart.isEmpty()) { toast("El carrito estÃ¡ vacÃ­o."); return }
+        if (discountRule != null) {
+            val stillEligible = eligibleDiscountRules(user, salesCart, readProducts())
+            val valid = (0 until stillEligible.length()).any { stillEligible.optJSONObject(it)?.optString("id") == discountRule.optString("id") }
+            if (!valid) {
+                toast("La promociÃ³n ya no estÃ¡ vigente o tu cuenta no estÃ¡ autorizada. Revisa el carrito.")
+                showPointOfSale()
+                return
+            }
+        }
+        val sessions = readCashSessions()
+        val openCash = if (paymentMethod == "Efectivo") currentOpenCashSession(sessions) else null
+        if (paymentMethod == "Efectivo" && openCash == null) {
+            AlertDialog.Builder(this).setTitle("Caja no abierta")
+                .setMessage("Para aceptar un pago en efectivo, la administradora debe abrir primero la caja. La venta no se ha registrado y el inventario no ha cambiado.")
+                .setPositiveButton("Ir a caja") { _, _ -> showCashManagement() }
+                .setNegativeButton("Volver", null).show()
+            return
+        }
+        val products = readProducts(); val sales = readSales(); val items = JSONArray()
+        val lines = salesCart.entries.toList()
+        for ((id, quantity) in lines) {
+            val index = findProductIndex(products, id)
+            val p = if (index >= 0) products.optJSONObject(index) else null
+            if (p == null || quantity <= 0 || p.optInt("stock", 0) < quantity) {
+                toast("Existencias insuficientes o producto no disponible. La venta no se guardÃ³."); showPointOfSale(); return
+            }
+        }
+        val now = System.currentTimeMillis(); val saleId = "V-$now-${(0..999).random()}"
+        val discountCalculation = calculateDiscount(lines, products, discountRule)
+        val subtotal = discountCalculation.optDouble("subtotal", 0.0)
+        val discountAmount = discountCalculation.optDouble("discountAmount", 0.0)
+        val total = discountCalculation.optDouble("total", subtotal)
+        val itemDiscounts = discountCalculation.optJSONObject("itemDiscounts") ?: JSONObject()
+        for ((id, quantity) in lines) {
+            val index = findProductIndex(products, id); val p = products.optJSONObject(index) ?: continue
+            val unitPrice = p.optDouble("price", 0.0); val lineSubtotal = unitPrice * quantity
+            val lineDiscount = itemDiscounts.optDouble(id, 0.0)
+            val lineTotal = (lineSubtotal - lineDiscount).coerceAtLeast(0.0)
+            val unitCost = p.optDouble("cost", 0.0).coerceAtLeast(0.0)
+            items.put(JSONObject().apply { put("productId", id); put("name", p.optString("name")); put("code", p.optString("code")); put("quantity", quantity); put("unitPrice", unitPrice); put("unitCost", unitCost); put("lineCost", unitCost * quantity); put("lineSubtotal", lineSubtotal); put("discountAmount", lineDiscount); put("lineTotal", lineTotal) })
+            p.put("stock", p.optInt("stock", 0) - quantity)
+            val movements = p.optJSONArray("stockMovements") ?: JSONArray()
+            movements.put(JSONObject().apply { put("type", "SALE"); put("saleId", saleId); put("quantity", -quantity); put("timestamp", now); put("username", user.optString("username")) })
+            p.put("stockMovements", movements); p.put("updatedAt", now)
+        }
+        sales.put(JSONObject().apply {
+            put("id", saleId); put("timestamp", now); put("sellerUsername", user.optString("username"))
+            put("sellerName", user.optString("displayName", user.optString("username"))); put("items", items)
+            put("subtotal", subtotal); put("discountAmount", discountAmount); put("total", total)
+            put("currency", "USD"); put("paymentMethod", paymentMethod); put("status", "COMPLETED")
+            if (discountRule != null && discountAmount > 0.0) {
+                put("discountId", discountRule.optString("id")); put("discountName", discountRule.optString("name"))
+                put("discountType", discountRule.optString("type")); put("discountValue", discountRule.optDouble("value"))
+            }
+            if (openCash != null) put("cashSessionId", openCash.optString("id"))
+        })
+        val editor = prefs.edit()
+            .putString(PRODUCTS_KEY, products.toString())
+            .putString(SALES_KEY, sales.toString())
+        if (paymentMethod == "Efectivo" && openCash != null) {
+            val cashMovements = readCashMovements()
+            cashMovements.put(JSONObject().apply {
+                put("id", "CM-$now-SALE"); put("sessionId", openCash.optString("id")); put("type", "SALE")
+                put("amount", total); put("note", "Venta $saleId"); put("saleId", saleId)
+                put("timestamp", now); put("username", user.optString("username"))
+            })
+            editor.putString(CASH_MOVEMENTS_KEY, cashMovements.toString())
+        }
+        // Venta, existencias y entrada de efectivo se guardan en una sola confirmaciÃ³n local.
+        val saved = editor.commit()
+        if (!saved) { toast("No se pudo guardar la venta. No se confirmÃ³ el cobro."); return }
+        salesCart.clear(); selectedDiscountId = ""
+        logEvent(user.optString("username"), "CompletÃ³ venta $saleId por ${money(total)} USD; descuento ${money(discountAmount)} USD; pago $paymentMethod")
+        AlertDialog.Builder(this).setTitle("Venta registrada")
+            .setMessage("NÃºmero: $saleId\nSubtotal: ${money(subtotal)} USD\nDescuento: ${money(discountAmount)} USD\nTOTAL: ${money(total)} USD\nPago: $paymentMethod\nVendedor: ${user.optString("displayName")}")
+            .setPositiveButton("Aceptar") { _, _ -> showHome() }.show()
+    }
+
+    // --------------------------------------------------
+    // DESCUENTOS Y PROMOCIONES
+    // --------------------------------------------------
+
+    private fun readDiscountRules(): JSONArray = try {
+        JSONArray(prefs.getString(DISCOUNT_RULES_KEY, "[]"))
+    } catch (_: Exception) { JSONArray() }
+
+    private fun saveDiscountRules(rules: JSONArray): Boolean =
+        prefs.edit().putString(DISCOUNT_RULES_KEY, rules.toString()).commit()
+
+    private fun parseDiscountDate(value: String): Long? {
+        if (value.isBlank()) return null
+        return try {
+            SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).apply { isLenient = false }
+                .parse(value.trim())?.time
+        } catch (_: Exception) { null }
+    }
+
+    private fun discountValueLabel(rule: JSONObject): String {
+        val value = rule.optDouble("value", 0.0)
+        return if (rule.optString("valueType") == "PERCENT") "${money(value)}%" else "${money(value)} USD"
+    }
+
+    private fun isDiscountAuthorized(rule: JSONObject, user: JSONObject): Boolean {
+        if (!hasPermission(user, DISCOUNTS) && !isStoreManager(user)) return false
+        val allowed = rule.optJSONArray("authorizedUsers") ?: JSONArray()
+        if (allowed.length() == 0) return true
+        val username = user.optString("username")
+        for (i in 0 until allowed.length()) if (allowed.optString(i).equals(username, true)) return true
+        return false
+    }
+
+    private fun eligibleDiscountRules(user: JSONObject, cart: Map<String, Int>, products: JSONArray): JSONArray {
+        val result = JSONArray()
+        val rules = readDiscountRules()
+        val now = System.currentTimeMillis()
+        var subtotal = 0.0
+        var quantity = 0
+        for ((id, qty) in cart) {
+            val ix = findProductIndex(products, id)
+            val product = if (ix >= 0) products.optJSONObject(ix) else null
+            if (product != null) { subtotal += product.optDouble("price", 0.0) * qty; quantity += qty }
+        }
+        for (i in 0 until rules.length()) {
+            val rule = rules.optJSONObject(i) ?: continue
+            if (!rule.optBoolean("enabled", true) || !isDiscountAuthorized(rule, user)) continue
+            val from = rule.optLong("activeFrom", 0L)
+            val until = rule.optLong("activeUntil", 0L)
+            if (from > 0L && now < from) continue
+            if (until > 0L && now > until) continue
+            if (subtotal < rule.optDouble("minPurchase", 0.0)) continue
+            if (quantity < rule.optInt("minQuantity", 0)) continue
+            if (rule.optString("type") == "ITEM") {
+                val productId = rule.optString("productId")
+                val category = rule.optString("category")
+                val hasMatch = cart.keys.any { id ->
+                    val ix = findProductIndex(products, id)
+                    val product = if (ix >= 0) products.optJSONObject(ix) else null
+                    product != null && (productId.isBlank() && category.isBlank() ||
+                        productId.isNotBlank() && id == productId ||
+                        category.isNotBlank() && product.optString("category").equals(category, true))
+                }
+                if (!hasMatch) continue
+            }
+            result.put(rule)
+        }
+        return result
+    }
+
+    private fun calculateDiscount(lines: List<Map.Entry<String, Int>>, products: JSONArray, rule: JSONObject?): JSONObject {
+        var subtotal = 0.0
+        val itemDiscounts = JSONObject()
+        for ((id, quantity) in lines) {
+            val ix = findProductIndex(products, id)
+            val product = if (ix >= 0) products.optJSONObject(ix) else null
+            if (product != null) subtotal += product.optDouble("price", 0.0) * quantity
+        }
+        if (rule == null || !rule.optBoolean("enabled", true)) {
+            return JSONObject().put("subtotal", subtotal).put("discountAmount", 0.0).put("total", subtotal).put("itemDiscounts", itemDiscounts)
+        }
+        val value = rule.optDouble("value", 0.0).coerceAtLeast(0.0)
+        var discount = 0.0
+        if (rule.optString("type") == "ITEM") {
+            val productId = rule.optString("productId")
+            val category = rule.optString("category")
+            for ((id, quantity) in lines) {
+                val ix = findProductIndex(products, id)
+                val product = if (ix >= 0) products.optJSONObject(ix) else null
+                if (product == null) continue
+                val matches = (productId.isBlank() && category.isBlank()) ||
+                    (productId.isNotBlank() && id == productId) ||
+                    (category.isNotBlank() && product.optString("category").equals(category, true))
+                if (!matches) continue
+                val lineSubtotal = product.optDouble("price", 0.0) * quantity
+                val lineDiscount = if (rule.optString("valueType") == "PERCENT") lineSubtotal * value / 100.0 else value * quantity
+                val capped = lineDiscount.coerceIn(0.0, lineSubtotal)
+                itemDiscounts.put(id, capped)
+                discount += capped
+            }
+        } else {
+            discount = if (rule.optString("valueType") == "PERCENT") subtotal * value / 100.0 else value
+            discount = discount.coerceIn(0.0, subtotal)
+            // Distribuye el descuento de compra entre las lÃ­neas para que la suma
+            // de los importes por artÃ­culo coincida con el total de la venta.
+            var allocated = 0.0
+            val nonEmptyLines = lines.filter { it.value > 0 }
+            for ((position, entry) in nonEmptyLines.withIndex()) {
+                val id = entry.key
+                val ix = findProductIndex(products, id)
+                val product = if (ix >= 0) products.optJSONObject(ix) else null
+                val lineSubtotal = (product?.optDouble("price", 0.0) ?: 0.0) * entry.value
+                val share = if (position == nonEmptyLines.lastIndex) discount - allocated
+                    else if (subtotal > 0.0) discount * lineSubtotal / subtotal else 0.0
+                val safeShare = share.coerceAtLeast(0.0)
+                itemDiscounts.put(id, safeShare)
+                allocated += safeShare
+            }
+        }
+        return JSONObject().put("subtotal", subtotal).put("discountAmount", discount)
+            .put("total", (subtotal - discount).coerceAtLeast(0.0)).put("itemDiscounts", itemDiscounts)
+    }
+
+    private fun showDiscountManagement() {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!isStoreManager(user)) { toast("Solo la administraciÃ³n puede crear o modificar promociones."); showHome(); return }
+        baseScreen("Descuentos y promociones", "La administraciÃ³n define las reglas; los trabajadores solo aplican las autorizadas.")
+        content.addView(button("Crear descuento o promociÃ³n") { showDiscountForm(null) })
+        content.addView(button("Consultar productos de baja rotaciÃ³n") { showSlowMovingProducts() })
+        content.addView(section("Reglas registradas"))
+        val rules = readDiscountRules()
+        if (rules.length() == 0) content.addView(note("TodavÃ­a no hay descuentos ni promociones."))
+        for (i in rules.length() - 1 downTo 0) {
+            val rule = rules.optJSONObject(i) ?: continue
+            val status = if (rule.optBoolean("enabled", true)) "ACTIVA (segÃºn vigencia)" else "DESACTIVADA"
+            val typeLabel = if (rule.optString("type") == "ITEM") "Por producto" else "Por compra"
+            val target = when {
+                rule.optString("productId").isNotBlank() -> "Producto: ${rule.optString("productName", rule.optString("productId"))}"
+                rule.optString("category").isNotBlank() -> "CategorÃ­a: ${rule.optString("category")}"
+                else -> "Todos los productos elegibles"
+            }
+            content.addView(note("${rule.optString("name")} Â· $status\n$typeLabel Â· ${discountValueLabel(rule)}\n$target\nCompra mÃ­nima: ${money(rule.optDouble("minPurchase"))} USD Â· Cantidad mÃ­nima: ${rule.optInt("minQuantity")}\nDesde: ${if (rule.optLong("activeFrom") > 0) formatDateTime(rule.optLong("activeFrom")) else "Sin lÃ­mite"}\nHasta: ${if (rule.optLong("activeUntil") > 0) formatDateTime(rule.optLong("activeUntil")) else "Sin lÃ­mite"}"))
+            content.addView(button("Editar: ${rule.optString("name")}") { showDiscountForm(rule) })
+            content.addView(button(if (rule.optBoolean("enabled", true)) "Desactivar" else "Activar") {
+                val fresh = readDiscountRules()
+                val index = (0 until fresh.length()).firstOrNull { fresh.optJSONObject(it)?.optString("id") == rule.optString("id") }
+                if (index == null) { toast("La regla ya no existe."); showDiscountManagement(); return@button }
+                val updated = fresh.optJSONObject(index) ?: return@button
+                updated.put("enabled", !updated.optBoolean("enabled", true))
+                if (saveDiscountRules(fresh)) {
+                    logEvent(user.optString("username"), "${if (updated.optBoolean("enabled")) "ActivÃ³" else "DesactivÃ³"} promociÃ³n ${updated.optString("name")}")
+                    showDiscountManagement()
+                } else toast("No se pudo guardar el cambio.")
+            })
+        }
+        content.addView(button("Volver al panel") { showHome() })
+    }
+
+    private fun showSlowMovingProducts() {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!isStoreManager(user)) { toast("Este informe estÃ¡ reservado a la administraciÃ³n."); return }
+        baseScreen("Productos de baja rotaciÃ³n", "Productos con existencias y sin ventas registradas en los Ãºltimos 30 dÃ­as")
+        val products = readProducts()
+        val sales = readSales()
+        val cutoff = System.currentTimeMillis() - 30L * 24L * 60L * 60L * 1000L
+        val soldRecently = mutableSetOf<String>()
+        for (i in 0 until sales.length()) {
+            val sale = sales.optJSONObject(i) ?: continue
+            if (sale.optLong("timestamp", 0L) < cutoff || sale.optString("status") != "COMPLETED") continue
+            val items = sale.optJSONArray("items") ?: JSONArray()
+            for (j in 0 until items.length()) {
+                val item = items.optJSONObject(j) ?: continue
+                soldRecently.add(item.optString("productId"))
+            }
+        }
+        var count = 0
+        for (i in 0 until products.length()) {
+            val product = products.optJSONObject(i) ?: continue
+            val id = product.optString("id")
+            if (product.optInt("stock", 0) <= 0 || id in soldRecently) continue
+            count++
+            content.addView(note("${product.optString("name")} Â· ${product.optString("category")}\nCÃ³digo: ${product.optString("code")} Â· Existencia: ${product.optInt("stock")}\nPrecio actual: ${money(product.optDouble("price"))} USD"))
+            content.addView(button("Crear descuento para ${product.optString("name")}") {
+                val seed = JSONObject().apply {
+                    put("type", "ITEM"); put("productId", id); put("productName", product.optString("name"))
+                    put("category", ""); put("valueType", "PERCENT"); put("enabled", true)
+                    put("minPurchase", 0.0); put("minQuantity", 0)
+                }
+                showDiscountForm(null, id)
+            })
+        }
+        if (count == 0) content.addView(note("No se encontraron productos con existencias sin ventas durante los Ãºltimos 30 dÃ­as."))
+        content.addView(button("Volver a descuentos") { showDiscountManagement() })
+    }
+
+    private fun showDiscountForm(existing: JSONObject?, presetProductId: String = "") {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!isStoreManager(user)) { toast("No tienes autorizaciÃ³n para modificar promociones."); return }
+        val name = field("Nombre o concepto de la promociÃ³n")
+        name.setText(existing?.optString("name").orEmpty())
+        val type = spinner(listOf("Por compra completa", "Por producto o categorÃ­a"))
+        type.setSelection(if (existing?.optString("type") == "ITEM" || presetProductId.isNotBlank()) 1 else 0)
+        val valueType = spinner(listOf("Porcentaje (%)", "Importe fijo (USD)"))
+        valueType.setSelection(if (existing?.optString("valueType") == "AMOUNT") 1 else 0)
+        val value = field("Valor del descuento", decimal = true)
+        value.setText(if (existing != null) existing.optString("value") else "")
+        val categoryOptions = listOf("Todas las categorÃ­as") + (categories + readCustomCategories()).distinct()
+        val category = spinner(categoryOptions)
+        val oldCategory = existing?.optString("category").orEmpty()
+        category.setSelection(categoryOptions.indexOf(oldCategory).coerceAtLeast(0))
+        val product = spinner(listOf("Todos los productos") + (0 until readProducts().length()).mapNotNull { readProducts().optJSONObject(it)?.let { p -> "${p.optString("name")} [${p.optString("id")}]" } })
+        val productIds = mutableListOf("")
+        val productArray = readProducts()
+        for (i in 0 until productArray.length()) productIds.add(productArray.optJSONObject(i)?.optString("id").orEmpty())
+        val oldProductIndex = productIds.indexOf(existing?.optString("productId")?.takeIf { it.isNotBlank() } ?: presetProductId).coerceAtLeast(0)
+        product.setSelection(oldProductIndex)
+        val minPurchase = field("Compra mÃ­nima en USD (0 = sin mÃ­nimo)", decimal = true)
+        minPurchase.setText(existing?.optString("minPurchase", "0") ?: "0")
+        val minQuantity = field("Cantidad mÃ­nima (0 = sin mÃ­nimo)", decimal = true)
+        minQuantity.setText(existing?.optString("minQuantity", "0") ?: "0")
+        val starts = field("Inicio dd/MM/aaaa HH:mm (vacÃ­o = inmediato)")
+        val ends = field("Fin dd/MM/aaaa HH:mm (vacÃ­o = sin vencimiento)")
+        starts.setText(existing?.optLong("activeFrom")?.takeIf { it > 0 }?.let { formatDateTime(it) }.orEmpty())
+        ends.setText(existing?.optLong("activeUntil")?.takeIf { it > 0 }?.let { formatDateTime(it) }.orEmpty())
+        val users = field("Usuarios autorizados separados por coma (vacÃ­o = todos con permiso)")
+        val allowed = existing?.optJSONArray("authorizedUsers") ?: JSONArray()
+        val allowedNames = (0 until allowed.length()).map { allowed.optString(it) }
+        users.setText(allowedNames.joinToString(","))
+        val enabled = CheckBox(this).apply { text = "PromociÃ³n habilitada"; isChecked = existing?.optBoolean("enabled", true) ?: true }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(24, 8, 24, 0)
+            addView(label("Nombre / concepto")); addView(name)
+            addView(label("Tipo")); addView(type)
+            addView(label("Modalidad")); addView(valueType)
+            addView(label("Valor")); addView(value)
+            addView(label("CategorÃ­a aplicable")); addView(category)
+            addView(label("Producto especÃ­fico (si se elige, prevalece sobre categorÃ­a)")); addView(product)
+            addView(label("Condiciones")); addView(minPurchase); addView(minQuantity)
+            addView(label("Vigencia")); addView(starts); addView(ends)
+            addView(label("QuiÃ©n puede aplicarla")); addView(users); addView(enabled)
+        }
+        AlertDialog.Builder(this).setTitle(if (existing == null) "Nueva promociÃ³n" else "Editar promociÃ³n")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setNegativeButton("Cancelar", null).setPositiveButton("Guardar", null)
+            .create().also { dialog ->
+                dialog.setOnShowListener {
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                        val title = name.text.toString().trim()
+                        val amount = numberOrNull(value.text.toString())
+                        val minSpend = numberOrNull(minPurchase.text.toString())
+                        val minQtyValue = numberOrNull(minQuantity.text.toString())
+                        val startText = starts.text.toString().trim()
+                        val endText = ends.text.toString().trim()
+                        val startMillis = if (startText.isBlank()) 0L else parseDiscountDate(startText)
+                        val endMillis = if (endText.isBlank()) 0L else parseDiscountDate(endText)
+                        if (title.isBlank() || amount == null || !amount.isFinite() || amount <= 0.0 ||
+                            (valueType.selectedItemPosition == 0 && amount > 100.0) ||
+                            minSpend == null || !minSpend.isFinite() || minSpend < 0.0 ||
+                            minQtyValue == null || !minQtyValue.isFinite() || minQtyValue < 0.0 || minQtyValue % 1.0 != 0.0 ||
+                            (startText.isNotBlank() && startMillis == null) || (endText.isNotBlank() && endMillis == null) ||
+                            (startMillis ?: 0L) > 0L && (endMillis ?: 0L) > 0L && startMillis!! > endMillis!!) {
+                            toast("Revisa los datos: valor, mÃ­nimos y fechas deben ser vÃ¡lidos. El porcentaje no puede superar 100%.")
+                            return@setOnClickListener
+                        }
+                        val selectedProductId = productIds.getOrNull(product.selectedItemPosition).orEmpty()
+                        val selectedCategory = if (category.selectedItemPosition == 0 || selectedProductId.isNotBlank()) "" else category.selectedItem.toString()
+                        val allowedUsers = JSONArray()
+                        users.text.toString().split(",").map { it.trim() }.filter { it.isNotBlank() }.distinctBy { it.lowercase(Locale.ROOT) }.forEach { allowedUsers.put(it) }
+                        val now = System.currentTimeMillis()
+                        val rule = JSONObject().apply {
+                            put("id", existing?.optString("id")?.takeIf { it.isNotBlank() } ?: "DS-$now-${(0..999).random()}")
+                            put("name", title); put("type", if (type.selectedItemPosition == 1) "ITEM" else "PURCHASE")
+                            put("valueType", if (valueType.selectedItemPosition == 0) "PERCENT" else "AMOUNT")
+                            put("value", amount); put("category", selectedCategory); put("productId", selectedProductId)
+                            if (selectedProductId.isNotBlank()) {
+                                val ix = findProductIndex(productArray, selectedProductId)
+                                put("productName", productArray.optJSONObject(ix)?.optString("name").orEmpty())
+                            }
+                            put("minPurchase", minSpend); put("minQuantity", minQtyValue.toInt())
+                            put("activeFrom", startMillis ?: 0L); put("activeUntil", endMillis ?: 0L)
+                            put("authorizedUsers", allowedUsers); put("enabled", enabled.isChecked)
+                            put("updatedAt", now); put("updatedBy", user.optString("username"))
+                            if (existing == null) { put("createdAt", now); put("createdBy", user.optString("username")) }
+                        }
+                        val fresh = readDiscountRules()
+                        val index = (0 until fresh.length()).firstOrNull { fresh.optJSONObject(it)?.optString("id") == rule.optString("id") }
+                        if (index == null) fresh.put(rule) else fresh.put(index, rule)
+                        if (!saveDiscountRules(fresh)) { toast("No se pudo guardar la promociÃ³n."); return@setOnClickListener }
+                        logEvent(user.optString("username"), "${if (existing == null) "CreÃ³" else "ModificÃ³"} promociÃ³n ${rule.optString("name")}")
+                        dialog.dismiss(); showDiscountManagement()
+                    }
+                }
+            }
+    }
+
+    // Lectura y cÃ¡lculo de caja. Cada funciÃ³n devuelve tipos concretos para evitar
+    // inferencias ambiguas del compilador Kotlin.
+    private fun readCashSessions(): JSONArray = try {
+        JSONArray(prefs.getString(CASH_SESSIONS_KEY, "[]"))
+    } catch (_: Exception) { JSONArray() }
+
+    private fun readCashMovements(): JSONArray = try {
+        JSONArray(prefs.getString(CASH_MOVEMENTS_KEY, "[]"))
+    } catch (_: Exception) { JSONArray() }
+
+    private fun currentOpenCashSession(sessions: JSONArray): JSONObject? {
+        for (i in sessions.length() - 1 downTo 0) {
+            val session = sessions.optJSONObject(i) ?: continue
+            if (session.optString("status") == "OPEN") return session
+        }
+        return null
+    }
+
+    private fun cashSessionTotals(sessionId: String, movements: JSONArray): Triple<Double, Double, Double> {
+        var incoming = 0.0
+        var outgoing = 0.0
+        var sales = 0.0
+        for (i in 0 until movements.length()) {
+            val movement = movements.optJSONObject(i) ?: continue
+            if (movement.optString("sessionId") != sessionId) continue
+            val amount = movement.optDouble("amount", 0.0)
+            when (movement.optString("type")) {
+                "IN" -> incoming += amount
+                "OUT" -> outgoing += amount
+                "SALE" -> sales += amount
+            }
+        }
+        return Triple(incoming, outgoing, sales)
+    }
+
+    private fun expectedCash(session: JSONObject, movements: JSONArray): Double {
+        val (incoming, outgoing, sales) = cashSessionTotals(session.optString("id"), movements)
+        return session.optDouble("openingAmount", 0.0) + incoming + sales - outgoing
+    }
+
+    private fun showCashManagement() {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!isStoreManager(user)) {
+            toast("La caja estÃ¡ reservada a la administradora o a una delegaciÃ³n vigente.")
+            showHome()
+            return
+        }
+        baseScreen("Caja y cierre de caja", "Control de efectivo Â· Solo administraciÃ³n")
+        val sessions = readCashSessions()
+        val movements = readCashMovements()
+        val active = currentOpenCashSession(sessions)
+        if (active == null) {
+            content.addView(note("No hay una caja abierta. Para registrar ventas en efectivo primero debes abrir la caja."))
+            content.addView(section("Abrir caja"))
+            val opening = field("Efectivo inicial en USD", decimal = true)
+            content.addView(label("Importe inicial")); content.addView(opening)
+            content.addView(button("Abrir caja") {
+                val amount = numberOrNull(opening.text.toString())
+                if (amount == null || !amount.isFinite() || amount < 0.0) {
+                    toast("Escribe un importe inicial vÃ¡lido, igual o mayor que cero.")
+                    return@button
+                }
+                val latest = readCashSessions()
+                if (currentOpenCashSession(latest) != null) {
+                    toast("Ya existe una caja abierta."); showCashManagement(); return@button
+                }
+                val now = System.currentTimeMillis()
+                val id = "CJ-$now-${(0..999).random()}"
+                val session = JSONObject().apply {
+                    put("id", id); put("openedAt", now); put("openedBy", user.optString("username"))
+                    put("openingAmount", amount); put("status", "OPEN")
+                }
+                latest.put(session)
+                val latestMovements = readCashMovements()
+                latestMovements.put(JSONObject().apply {
+                    put("id", "CM-$now-OPEN"); put("sessionId", id); put("type", "OPENING")
+                    put("amount", amount); put("note", "Fondo inicial"); put("timestamp", now)
+                    put("username", user.optString("username"))
+                })
+                val saved = prefs.edit()
+                    .putString(CASH_SESSIONS_KEY, latest.toString())
+                    .putString(CASH_MOVEMENTS_KEY, latestMovements.toString())
+                    .commit()
+                if (!saved) { toast("No se pudo guardar la apertura de caja."); return@button }
+                logEvent(user.optString("username"), "AbriÃ³ caja $id con fondo inicial ${money(amount)} USD")
+                toast("Caja abierta correctamente.")
+                showCashManagement()
+            })
+        } else {
+            val id = active.optString("id")
+            val (incoming, outgoing, sales) = cashSessionTotals(id, movements)
+            val expected = active.optDouble("openingAmount", 0.0) + incoming + sales - outgoing
+            content.addView(note(
+                "ESTADO: CAJA ABIERTA\nNÃºmero: $id\nApertura: ${formatDateTime(active.optLong("openedAt"))}\nResponsable: ${active.optString("openedBy")}\nFondo inicial: ${money(active.optDouble("openingAmount"))} USD\nEntradas manuales: ${money(incoming)} USD\nVentas en efectivo: ${money(sales)} USD\nSalidas: ${money(outgoing)} USD\nEFECTIVO ESPERADO: ${money(expected)} USD"
+            ))
+            content.addView(section("Movimientos de la sesiÃ³n"))
+            var movementCount = 0
+            for (i in movements.length() - 1 downTo 0) {
+                val movement = movements.optJSONObject(i) ?: continue
+                if (movement.optString("sessionId") != id || movement.optString("type") == "OPENING") continue
+                movementCount++
+                val movementName = when (movement.optString("type")) {
+                    "IN" -> "ENTRADA"
+                    "OUT" -> "SALIDA"
+                    "SALE" -> "VENTA EN EFECTIVO"
+                    else -> movement.optString("type")
+                }
+                val sign = if (movement.optString("type") == "OUT") "â" else "+"
+                content.addView(note("$movementName Â· ${formatDateTime(movement.optLong("timestamp"))}\n$sign${money(movement.optDouble("amount"))} USD Â· ${movement.optString("note")}\nRegistrÃ³: ${movement.optString("username")}"))
+            }
+            if (movementCount == 0) content.addView(note("No hay movimientos adicionales en esta sesiÃ³n."))
+            content.addView(section("Registrar movimiento"))
+            content.addView(button("Registrar entrada de efectivo") { showCashMovementDialog(active, "IN") })
+            content.addView(button("Registrar salida de efectivo") { showCashMovementDialog(active, "OUT") })
+            content.addView(section("Arqueo y cierre"))
+            val counted = field("Efectivo contado en USD", decimal = true)
+            content.addView(label("Cuenta fÃ­sicamente el efectivo e introduce el total")); content.addView(counted)
+            content.addView(button("Revisar y cerrar caja") {
+                val actual = numberOrNull(counted.text.toString())
+                if (actual == null || !actual.isFinite() || actual < 0.0) {
+                    toast("Escribe el efectivo contado, igual o mayor que cero.")
+                    return@button
+                }
+                val latestSessions = readCashSessions()
+                val latestActive = currentOpenCashSession(latestSessions)
+                if (latestActive == null || latestActive.optString("id") != id) {
+                    toast("La sesiÃ³n de caja cambiÃ³. Actualiza la pantalla."); showCashManagement(); return@button
+                }
+                val latestMovements = readCashMovements()
+                val expectedNow = expectedCash(latestActive, latestMovements)
+                val difference = actual - expectedNow
+                AlertDialog.Builder(this)
+                    .setTitle("Confirmar cierre de caja")
+                    .setMessage("Efectivo esperado: ${money(expectedNow)} USD\nEfectivo contado: ${money(actual)} USD\nDiferencia: ${money(difference)} USD\n\nEl cierre quedarÃ¡ registrado y no se podrÃ¡ reabrir desde esta pantalla.")
+                    .setNegativeButton("Volver", null)
+                    .setPositiveButton("Confirmar cierre") { _, _ ->
+                        val freshSessions = readCashSessions()
+                        val fresh = currentOpenCashSession(freshSessions)
+                        if (fresh == null || fresh.optString("id") != id) {
+                            toast("La caja ya no estÃ¡ abierta. Actualiza la pantalla."); showCashManagement(); return@setPositiveButton
+                        }
+                        val closedAt = System.currentTimeMillis()
+                        fresh.put("status", "CLOSED"); fresh.put("closedAt", closedAt)
+                        fresh.put("closedBy", user.optString("username")); fresh.put("expectedAmount", expectedNow)
+                        fresh.put("countedAmount", actual); fresh.put("difference", difference)
+                        val saved = prefs.edit().putString(CASH_SESSIONS_KEY, freshSessions.toString()).commit()
+                        if (!saved) { toast("No se pudo guardar el cierre."); return@setPositiveButton }
+                        logEvent(user.optString("username"), "CerrÃ³ caja $id; esperado ${money(expectedNow)} USD, contado ${money(actual)} USD, diferencia ${money(difference)} USD")
+                        AlertDialog.Builder(this).setTitle("Caja cerrada")
+                            .setMessage("Diferencia registrada: ${money(difference)} USD.\nEl cierre quedÃ³ guardado.")
+                            .setPositiveButton("Aceptar") { _, _ -> showCashManagement() }.show()
+                    }.show()
+            })
+        }
+
+        content.addView(section("Historial de cierres"))
+        var closedCount = 0
+        for (i in sessions.length() - 1 downTo 0) {
+            val session = sessions.optJSONObject(i) ?: continue
+            if (session.optString("status") != "CLOSED") continue
+            closedCount++
+            content.addView(note(
+                "${session.optString("id")} Â· ${formatDateTime(session.optLong("openedAt"))}\nCerrÃ³: ${session.optString("closedBy")} Â· ${formatDateTime(session.optLong("closedAt"))}\nEsperado: ${money(session.optDouble("expectedAmount"))} USD Â· Contado: ${money(session.optDouble("countedAmount"))} USD\nDiferencia: ${money(session.optDouble("difference"))} USD"
+            ))
+        }
+        if (closedCount == 0) content.addView(note("TodavÃ­a no hay cierres de caja."))
+        content.addView(button("Volver al panel") { showHome() })
+    }
+
+    private fun showCashMovementDialog(session: JSONObject, type: String) {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!isStoreManager(user)) { toast("No tienes autorizaciÃ³n para modificar la caja."); return }
+        val amountField = field("Importe en USD", decimal = true)
+        val reasonField = field(if (type == "IN") "Motivo de la entrada" else "Motivo de la salida")
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(28, 8, 28, 0)
+            addView(label("Importe")); addView(amountField)
+            addView(label("Motivo obligatorio")); addView(reasonField)
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (type == "IN") "Entrada de efectivo" else "Salida de efectivo")
+            .setView(box)
+            .setNegativeButton("Cancelar", null)
+            .setPositiveButton("Guardar movimiento", null)
+            .create().also { dialog ->
+                dialog.setOnShowListener {
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                        val amount = numberOrNull(amountField.text.toString())
+                        val reason = reasonField.text.toString().trim()
+                        if (amount == null || !amount.isFinite() || amount <= 0.0 || reason.isBlank()) {
+                            toast("Indica un importe mayor que cero y el motivo del movimiento.")
+                            return@setOnClickListener
+                        }
+                        val sessions = readCashSessions()
+                        val active = currentOpenCashSession(sessions)
+                        if (active == null || active.optString("id") != session.optString("id")) {
+                            toast("La caja ya no estÃ¡ abierta. Actualiza la pantalla."); dialog.dismiss(); showCashManagement(); return@setOnClickListener
+                        }
+                        val now = System.currentTimeMillis()
+                        val movements = readCashMovements()
+                        movements.put(JSONObject().apply {
+                            put("id", "CM-$now-${(0..999).random()}"); put("sessionId", session.optString("id"))
+                            put("type", type); put("amount", amount); put("note", reason)
+                            put("timestamp", now); put("username", user.optString("username"))
+                        })
+                        val saved = prefs.edit().putString(CASH_MOVEMENTS_KEY, movements.toString()).commit()
+                        if (!saved) { toast("No se pudo guardar el movimiento."); return@setOnClickListener }
+                        logEvent(user.optString("username"), "RegistrÃ³ ${if (type == "IN") "entrada" else "salida"} de caja por ${money(amount)} USD: $reason")
+                        dialog.dismiss(); showCashManagement()
+                    }
+                }
+                dialog.show()
+            }
+    }
+
+    // --------------------------------------------------
+    // FINANZAS: REGISTROS Y RESUMEN ECONÃMICO
+    // --------------------------------------------------
+
+    private fun readFinanceRecords(): JSONArray = try {
+        JSONArray(prefs.getString(FINANCE_RECORDS_KEY, "[]"))
+    } catch (_: Exception) { JSONArray() }
+
+    private fun saveFinanceRecords(records: JSONArray): Boolean =
+        prefs.edit().putString(FINANCE_RECORDS_KEY, records.toString()).commit()
+
+    private fun financeTypeLabel(type: String): String = when (type) {
+        "PAYROLL" -> "Salario/comisiÃ³n"
+        "TAX" -> "Pago de impuesto"
+        "INVESTMENT" -> "InversiÃ³n/aporte"
+        else -> "Gasto"
+    }
+
+    private fun showFinanceRecordForm(type: String) {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!isStoreManager(user)) { toast("La informaciÃ³n financiera estÃ¡ reservada a la administraciÃ³n."); showHome(); return }
+        val amountField = field("Importe en USD", decimal = true)
+        val categoryField = field(when (type) {
+            "PAYROLL" -> "Nombre del trabajador y concepto"
+            "TAX" -> "Tipo de impuesto u obligaciÃ³n"
+            "INVESTMENT" -> "Tipo de inversiÃ³n o aporte"
+            else -> "CategorÃ­a: alquiler, electricidad, transporte..."
+        })
+        val detailField = field("DescripciÃ³n o comprobante (opcional)")
+        val workerField = if (type == "PAYROLL") field("Usuario del trabajador (opcional)") else null
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(28, 8, 28, 0)
+            addView(label("Importe en USD")); addView(amountField)
+            addView(label("CategorÃ­a o destinatario")); addView(categoryField)
+            if (workerField != null) { addView(label("Usuario del trabajador")); addView(workerField) }
+            addView(label("Detalle")); addView(detailField)
+        }
+        AlertDialog.Builder(this).setTitle("Registrar ${financeTypeLabel(type).lowercase(Locale.ROOT)}")
+            .setView(box).setNegativeButton("Cancelar", null).setPositiveButton("Guardar", null)
+            .create().also { dialog ->
+                dialog.setOnShowListener {
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                        val amount = numberOrNull(amountField.text.toString())
+                        val category = categoryField.text.toString().trim()
+                        if (amount == null || !amount.isFinite() || amount <= 0.0 || category.isBlank()) {
+                            toast("Indica un importe vÃ¡lido mayor que cero y una categorÃ­a o destinatario.")
+                            return@setOnClickListener
+                        }
+                        val records = readFinanceRecords(); val now = System.currentTimeMillis()
+                        records.put(JSONObject().apply {
+                            put("id", "F-$now-${(0..999).random()}"); put("type", type)
+                            put("amount", amount); put("category", category)
+                            put("description", detailField.text.toString().trim())
+                            put("workerUsername", workerField?.text?.toString()?.trim().orEmpty())
+                            put("timestamp", now); put("createdBy", user.optString("username"))
+                            put("currency", "USD")
+                        })
+                        if (!saveFinanceRecords(records)) { toast("No se pudo guardar el registro financiero."); return@setOnClickListener }
+                        logEvent(user.optString("username"), "RegistrÃ³ ${financeTypeLabel(type)} por ${money(amount)} USD: $category")
+                        dialog.dismiss(); showFinancialSummary()
+                    }
+                }
+                dialog.show()
+            }
+    }
+
+    private fun showFinancialSummary() {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!isStoreManager(user)) { toast("El resumen financiero es exclusivo de administraciÃ³n."); showHome(); return }
+        baseScreen("Resumen econÃ³mico", "Importes registrados en este dispositivo Â· USD")
+        val sales = readSales(); val records = readFinanceRecords()
+        var revenue = 0.0; var discounts = 0.0; var cogs = 0.0; var salesWithoutCost = 0
+        for (i in 0 until sales.length()) {
+            val sale = sales.optJSONObject(i) ?: continue
+            if (sale.optString("status") != "COMPLETED") continue
+            revenue += sale.optDouble("total", 0.0).coerceAtLeast(0.0)
+            discounts += sale.optDouble("discountAmount", 0.0).coerceAtLeast(0.0)
+            val items = sale.optJSONArray("items") ?: JSONArray(); var saleHasCost = true
+            for (j in 0 until items.length()) {
+                val item = items.optJSONObject(j) ?: continue
+                if (!item.has("lineCost")) { saleHasCost = false; continue }
+                cogs += item.optDouble("lineCost", 0.0).coerceAtLeast(0.0)
+            }
+            if (!saleHasCost) salesWithoutCost++
+        }
+        var expenses = 0.0; var payroll = 0.0; var taxes = 0.0; var investments = 0.0
+        for (i in 0 until records.length()) {
+            val r = records.optJSONObject(i) ?: continue
+            val amount = r.optDouble("amount", 0.0).coerceAtLeast(0.0)
+            when (r.optString("type")) {
+                "PAYROLL" -> payroll += amount
+                "TAX" -> taxes += amount
+                "INVESTMENT" -> investments += amount
+                else -> expenses += amount
+            }
+        }
+        val grossProfit = revenue - cogs
+        val operatingResult = grossProfit - expenses - payroll
+        val afterTaxPayments = operatingResult - taxes
+        content.addView(section("Ventas"))
+        content.addView(note("Ventas netas registradas: ${money(revenue)} USD\nDescuentos aplicados: ${money(discounts)} USD\nCosto de mercancÃ­a vendida conocido: ${money(cogs)} USD"))
+        content.addView(section("Resultado calculado"))
+        content.addView(note("Margen bruto estimado: ${money(grossProfit)} USD\nGastos registrados: ${money(expenses)} USD\nSalarios y comisiones pagados: ${money(payroll)} USD\nResultado antes de pagos de impuestos: ${money(operatingResult)} USD\nImpuestos pagados registrados: ${money(taxes)} USD\nResultado despuÃ©s de pagos registrados: ${money(afterTaxPayments)} USD"))
+        content.addView(section("Inversiones y calidad de los datos"))
+        content.addView(note("Inversiones/aportes registrados: ${money(investments)} USD\nVentas antiguas sin costo histÃ³rico guardado: $salesWithoutCost\nLas inversiones no se descuentan automÃ¡ticamente del resultado operativo."))
+        if (salesWithoutCost > 0) content.addView(note("ATENCIÃN: el costo de mercancÃ­a de algunas ventas anteriores no quedÃ³ guardado. Por eso el resultado no representa todavÃ­a la ganancia real completa. Las ventas nuevas guardarÃ¡n una copia del costo unitario al momento de vender."))
+        content.addView(note("Este resumen usa solo los registros guardados en este telÃ©fono. No incluye todavÃ­a reservas automÃ¡ticas, impuestos calculados por normativa cubana, salarios pendientes ni sincronizaciÃ³n entre dispositivos."))
+        content.addView(button("Registrar gasto") { showFinanceRecordForm("EXPENSE") })
+        content.addView(button("Registrar salario o comisiÃ³n pagada") { showFinanceRecordForm("PAYROLL") })
+        content.addView(button("Registrar pago de impuesto") { showFinanceRecordForm("TAX") })
+        content.addView(button("Registrar inversiÃ³n o aporte") { showFinanceRecordForm("INVESTMENT") })
+        content.addView(button("Ver historial financiero") { showFinanceHistory() })
+        content.addView(button("Volver al panel") { showHome() })
+    }
+
+    private fun showFinanceHistory() {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!isStoreManager(user)) { toast("El historial financiero es exclusivo de administraciÃ³n."); showHome(); return }
+        baseScreen("Historial financiero", "Gastos, nÃ³minas, impuestos e inversiones registrados")
+        val records = readFinanceRecords()
+        if (records.length() == 0) content.addView(note("TodavÃ­a no hay registros financieros."))
+        for (i in records.length() - 1 downTo 0) {
+            val r = records.optJSONObject(i) ?: continue
+            val worker = r.optString("workerUsername").takeIf { it.isNotBlank() }?.let { "\nTrabajador: $it" } ?: ""
+            content.addView(note("${financeTypeLabel(r.optString("type"))} Â· ${r.optString("category")}\nImporte: ${money(r.optDouble("amount"))} USD\nFecha: ${formatDateTime(r.optLong("timestamp"))}$worker\n${r.optString("description")}\nRegistrado por: ${r.optString("createdBy")}"))
+        }
+        content.addView(button("Volver al resumen econÃ³mico") { showFinancialSummary() })
+    }
+
+    private fun showSalesHistory() {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!isStoreManager(user)) { toast("El historial general estÃ¡ reservado a la administraciÃ³n."); showHome(); return }
+        baseScreen("Historial de ventas", "Ventas completadas registradas en este dispositivo")
+        val sales = readSales()
+        if (sales.length() == 0) content.addView(note("TodavÃ­a no hay ventas registradas."))
+        for (i in sales.length() - 1 downTo 0) {
+            val sale = sales.optJSONObject(i) ?: continue
+            val items = sale.optJSONArray("items") ?: JSONArray()
+            val names = (0 until items.length()).mapNotNull { j -> items.optJSONObject(j)?.let { "${it.optString("name")} x${it.optInt("quantity")}" } }.joinToString(", ")
+            val subtotal = sale.optDouble("subtotal", sale.optDouble("total"))
+            val discount = sale.optDouble("discountAmount", 0.0)
+            val discountLabel = if (discount > 0.0) "\nDescuento: ${sale.optString("discountName", "PromociÃ³n")} Â· ${money(discount)} USD" else ""
+            content.addView(note("Venta: ${sale.optString("id")}\nFecha: ${formatDateTime(sale.optLong("timestamp"))}\nVendedor: ${sale.optString("sellerName")}\nSubtotal: ${money(subtotal)} USD$discountLabel\nTotal: ${money(sale.optDouble("total"))} ${sale.optString("currency", "USD")}\nPago: ${sale.optString("paymentMethod")}\nArtÃ­culos: $names"))
+        }
+        content.addView(button("Volver al panel") { showHome() })
+    }
+
+    private fun showMySales() {
+        val user = currentUser ?: run { showLogin(); return }
+        if (!hasPermission(user, "MY_SALES")) { toast("No tienes permiso para consultar tus ventas."); showHome(); return }
+        baseScreen("Mis ventas y comisiones", "Solo se muestran las ventas de tu propia cuenta")
+        val sales = readSales(); var count = 0; var total = 0.0
+        for (i in 0 until sales.length()) { val sale = sales.optJSONObject(i) ?: continue; if (sale.optString("sellerUsername") == user.optString("username")) { count++; total += sale.optDouble("total", 0.0) } }
+        content.addView(note("Ventas completadas: $count\nImporte vendido: ${money(total)} USD\nComisiÃ³n: pendiente de configurar por la administradora."))
+        for (i in sales.length() - 1 downTo 0) {
+            val sale = sales.optJSONObject(i) ?: continue
+            if (sale.optString("sellerUsername") == user.optString("username")) content.addView(note("${sale.optString("id")} Â· ${formatDateTime(sale.optLong("timestamp"))}\nTotal: ${money(sale.optDouble("total"))} USD Â· ${sale.optString("paymentMethod")}"))
+        }
+        content.addView(button("Volver al panel") { showHome() })
+    }
+
+    // --------------------------------------------------
+    // GESTIÃN DE TRABAJADORES
+    // --------------------------------------------------
+
+    private fun showWorkers() {
+        if (!requireAdmin()) return
+
+        baseScreen("Trabajadores", "Cuentas, permisos individuales y delegaciÃ³n temporal")
+        content.addView(section("Crear trabajador"))
+
+        val display = field("Nombre del trabajador")
+        val username = field("Nombre de usuario")
+        val password = field("ContraseÃ±a inicial (mÃ­nimo 8 caracteres)", password = true)
+        content.addView(label("Nombre")); content.addView(display)
+        content.addView(label("Usuario")); content.addView(username)
+        content.addView(label("ContraseÃ±a inicial")); content.addView(password)
+        content.addView(note("Selecciona ahora los mÃ³dulos que tendrÃ¡ esta persona. Puedes modificarlos mÃ¡s adelante."))
+
+        val checks = linkedMapOf<String, CheckBox>()
+        for ((key, title) in workerPermissionModules) {
+            val check = CheckBox(this).apply { text = title; isChecked = key == INVENTORY || key == PRICE }
+            checks[key] = check
+            content.addView(check)
+        }
+
+        content.addView(button("Crear cuenta y guardar permisos") {
+            val name = display.text.toString().trim()
+            val userName = username.text.toString().trim()
+            val pass = password.text.toString()
+            if (name.isBlank() || !userName.matches(Regex("[A-Za-z0-9._-]{3,32}")) || pass.length < 8) {
+                toast("Revisa el nombre, el usuario y la contraseÃ±a. El usuario debe tener 3 a 32 caracteres vÃ¡lidos y la contraseÃ±a al menos 8 caracteres.")
+                return@button
+            }
+            val users = readUsers()
+            for (i in 0 until users.length()) {
+                if (users.optJSONObject(i)?.optString("username")?.equals(userName, true) == true) {
+                    toast("Ese nombre de usuario ya existe.")
+                    return@button
+                }
+            }
+            val permissions = JSONArray()
+            for ((key, check) in checks) if (check.isChecked) permissions.put(key)
+            val newWorker = makeUser(userName, name, WORKER, pass, permissions)
+            users.put(newWorker)
+            saveUsers(users)
+            logEvent(currentUser?.optString("username") ?: "", "CreÃ³ trabajador $userName con ${permissions.length()} permisos")
+            toast("Trabajador creado con ${permissions.length()} mÃ³dulos asignados.")
+            showWorkers()
+        })
+
+        content.addView(section("Cuentas existentes"))
+        val users = readUsers()
+        var count = 0
+        for (i in 0 until users.length()) {
+            val worker = users.optJSONObject(i) ?: continue
+            if (worker.optString("role") != WORKER) continue
+            count++
+            val active = worker.optBoolean("active", true)
+            val permissions = worker.optJSONArray("permissions") ?: JSONArray()
+            val selectedNames = permissionModules.filter { contains(permissions, it.first) }.map { it.second }
+            val until = worker.optLong("temporaryAdminUntil", 0L)
+            val delegated = active && until > System.currentTimeMillis()
+            val delegationText = if (delegated) "\nADMINISTRACIÃN TEMPORAL ACTIVA hasta ${formatDateTime(until)}" else ""
+            content.addView(note(
+                "${worker.optString("displayName")} Â· @${worker.optString("username")} Â· ${if (active) "Activo" else "Desactivado"}$delegationText\nMÃ³dulos (${selectedNames.size}): ${if (selectedNames.isEmpty()) "Ninguno" else selectedNames.joinToString(", ")}"
+            ))
+            content.addView(button(if (active) "Desactivar cuenta" else "Activar cuenta") {
+                worker.put("active", !active)
+                if (!active) worker.put("temporaryAdminUntil", 0L)
+                replaceUser(users, worker); saveUsers(users)
+                logEvent(currentUser?.optString("username") ?: "", "${if (active) "DesactivÃ³" else "ActivÃ³"} ${worker.optString("username")}")
+                showWorkers()
+            })
+            content.addView(button("Editar mÃ³dulos y permisos") { editPermissions(worker) })
+            content.addView(button("${if (delegated) "Revocar" else "Conceder"} administraciÃ³n temporal") {
+                if (delegated) revokeTemporaryAdministration(worker) else grantTemporaryAdministration(worker)
+            })
+            content.addView(button("Restablecer contraseÃ±a") { resetWorkerPassword(worker) })
+        }
+        if (count == 0) content.addView(note("TodavÃ­a no hay trabajadores registrados."))
+        content.addView(note("La administraciÃ³n temporal concede acceso a los mÃ³dulos operativos y financieros, pero no permite cambiar la cuenta principal ni concederse permisos permanentes. La revocaciÃ³n y el vencimiento se registran."))
+        content.addView(button("Volver al panel") { showHome() })
+    }
+
+    private fun editPermissions(worker: JSONObject) {
+        if (!requireAdmin()) return
+        val keys = workerPermissionModules.map { it.first }
+        val choices = workerPermissionModules.map { it.second }.toTypedArray()
+        val currentPermissions = worker.optJSONArray("permissions") ?: JSONArray()
+        val selected = BooleanArray(keys.size) { index -> contains(currentPermissions, keys[index]) }
+        AlertDialog.Builder(this)
+            .setTitle("MÃ³dulos de ${worker.optString("displayName")}")
+            .setMultiChoiceItems(choices, selected) { _, which, checked -> selected[which] = checked }
+            .setPositiveButton("Guardar permisos") { _, _ ->
+                val permissions = JSONArray()
+                for (i in keys.indices) if (selected[i]) permissions.put(keys[i])
+                worker.put("permissions", permissions)
+                val users = readUsers(); replaceUser(users, worker); saveUsers(users)
+                logEvent(currentUser?.optString("username") ?: "", "ActualizÃ³ mÃ³dulos de ${worker.optString("username")}")
+                toast("Permisos actualizados.")
+                showWorkers()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun grantTemporaryAdministration(worker: JSONObject) {
+        if (!requireAdmin()) return
+        if (!worker.optBoolean("active", true)) {
+            toast("Activa la cuenta antes de conceder una delegaciÃ³n.")
+            return
+        }
+        val hoursInput = field("DuraciÃ³n en horas (1 a 720)", decimal = false).apply { setText("24") }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(28, 8, 28, 0)
+            addView(note("La delegaciÃ³n comienza al confirmar y vence automÃ¡ticamente. Puedes revocarla antes de tiempo."))
+            addView(hoursInput)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Delegar administraciÃ³n de la tienda")
+            .setMessage("Trabajadora: ${worker.optString("displayName")}")
+            .setView(box)
+            .setPositiveButton("Activar delegaciÃ³n") { _, _ ->
+                val hours = hoursInput.text.toString().trim().toIntOrNull()
+                if (hours == null || hours !in 1..720) {
+                    toast("Indica una duraciÃ³n entre 1 y 720 horas.")
+                    return@setPositiveButton
+                }
+                val expiry = System.currentTimeMillis() + hours * 60L * 60L * 1000L
+                worker.put("temporaryAdminUntil", expiry)
+                val users = readUsers(); replaceUser(users, worker); saveUsers(users)
+                logEvent(currentUser?.optString("username") ?: "", "ConcediÃ³ administraciÃ³n temporal a ${worker.optString("username")} por $hours horas; vence ${formatDateTime(expiry)}")
+                toast("DelegaciÃ³n activada por $hours horas.")
+                showWorkers()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    private fun revokeTemporaryAdministration(worker: JSONObject) {
+        if (!requireAdmin()) return
+        worker.put("temporaryAdminUntil", 0L)
+        val users = readUsers(); replaceUser(users, worker); saveUsers(users)
+        logEvent(currentUser?.optString("username") ?: "", "RevocÃ³ administraciÃ³n temporal de ${worker.optString("username")}")
+        toast("DelegaciÃ³n revocada.")
+        showWorkers()
+    }
+
+    private fun resetWorkerPassword(worker: JSONObject) {
+        if (!requireAdmin()) return
+
+        val newPassword = field("Nueva contraseÃ±a", password = true)
+        val confirm = field("Repetir contraseÃ±a", password = true)
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 8, 24, 0)
+            addView(newPassword)
+            addView(confirm)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Restablecer contraseÃ±a")
+            .setMessage("Cuenta: ${worker.optString("username")}")
+            .setView(layout)
+            .setPositiveButton("Guardar") { _, _ ->
+                val p = newPassword.text.toString()
+
+                if (p.length < 8 || p != confirm.text.toString()) {
+                    toast("La contraseÃ±a debe tener 8 caracteres y coincidir.")
+                    return@setPositiveButton
+                }
+
+                val replacement = makeUser(
+                    worker.optString("username"),
+                    worker.optString("displayName"),
+                    WORKER,
+                    p,
+                    worker.optJSONArray("permissions") ?: JSONArray()
+                )
+
+                replacement.put("active", worker.optBoolean("active", true))
+                replacement.put("temporaryAdminUntil", 0L)
+
+                val users = readUsers()
+                replaceUser(users, replacement)
+                saveUsers(users)
+
+                // Un restablecimiento autorizado tambiÃ©n libera un bloqueo local previo.
+                val key = lockKey(worker.optString("username"))
+                prefs.edit()
+                    .remove(key + "_attempts")
+                    .remove(key + "_until")
+                    .apply()
+
+                logEvent(
+                    currentUser?.optString("username") ?: "",
+                    "RestableciÃ³ contraseÃ±a de ${worker.optString("username")}"
+                )
+
+                toast("ContraseÃ±a restablecida.")
+                showWorkers()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    // --------------------------------------------------
+    // CAMBIO DE CONTRASEÃA PERSONAL
+    // --------------------------------------------------
+
+    private fun changeOwnPassword() {
+        val user = currentUser ?: return
+
+        val oldPassword = field("ContraseÃ±a actual", password = true)
+        val newPassword = field("Nueva contraseÃ±a", password = true)
+        val confirm = field("Repetir nueva contraseÃ±a", password = true)
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(24, 8, 24, 0)
+            addView(oldPassword)
+            addView(newPassword)
+            addView(confirm)
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Cambiar contraseÃ±a")
+            .setView(layout)
+            .setPositiveButton("Guardar") { _, _ ->
+                if (!verifyPassword(
+                    oldPassword.text.toString(),
+                    user.optString("salt"),
+                    user.optString("passwordHash")
+                )) {
+                    toast("La contraseÃ±a actual no es correcta.")
+                    return@setPositiveButton
+                }
+
+                val p = newPassword.text.toString()
+
+                if (p.length < 8 || p != confirm.text.toString()) {
+                    toast("La nueva contraseÃ±a debe tener 8 caracteres y coincidir.")
+                    return@setPositiveButton
+                }
+
+                val replacement = makeUser(
+                    user.optString("username"),
+                    user.optString("displayName"),
+                    user.optString("role"),
+                    p,
+                    user.optJSONArray("permissions") ?: JSONArray()
+                )
+
+                replacement.put("active", user.optBoolean("active", true))
+                replacement.put("temporaryAdminUntil", user.optLong("temporaryAdminUntil", 0L))
+
+                val users = readUsers()
+                replaceUser(users, replacement)
+                saveUsers(users)
+
+                currentUser = replacement
+
+                logEvent(
+                    user.optString("username"),
+                    "CambiÃ³ su contraseÃ±a"
+                )
+
+                toast("ContraseÃ±a actualizada.")
+                showHome()
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    // --------------------------------------------------
+    // PRODUCTOS: SE CONSERVA LA CLAVE ORIGINAL
+    // --------------------------------------------------
+
+    private fun showProductForm(productId: String? = null) {
+        if (!requireStoreManager()) return
+
+        val products = readProducts()
+        var existingIndex = -1
+        var existing: JSONObject? = null
+        if (productId != null) {
+            for (i in 0 until products.length()) {
+                val item = products.optJSONObject(i) ?: continue
+                if (item.optString("id") == productId) {
+                    existingIndex = i
+                    existing = item
+                    break
+                }
+            }
+        }
+        val editing = existing != null
+        baseScreen(
+            if (editing) "Editar producto" else "Registrar producto",
+            "Datos de identificaciÃ³n y valoraciÃ³n en USD. La existencia se controla por entradas de mercancÃ­a."
+        )
+
+        val name = field("DescripciÃ³n del producto").apply { setText(existing?.optString("name") ?: "") }
+        val code = field("CÃ³digo interno o cÃ³digo de barras").apply { setText(existing?.optString("code") ?: "") }
+        val categoryItems = allProductCategories()
+        val category = spinner(categoryItems).apply {
+            val selected = categoryItems.indexOf(existing?.optString("category"))
+            if (selected >= 0) setSelection(selected)
+        }
+        val conditionItems = listOf("Nuevo", "Segunda mano")
+        val condition = spinner(conditionItems).apply {
+            val selected = conditionItems.indexOf(existing?.optString("condition"))
+            if (selected >= 0) setSelection(selected)
+        }
+        val lot = field("Paca o lote de procedencia (opcional)").apply { setText(existing?.optString("lot") ?: "") }
+        val quantity = field(if (editing) "Existencia actual (solo referencia)" else "Cantidad inicial de unidades", decimal = true).apply {
+            setText(if (editing) existing?.optInt("stock", 0).toString() else "0")
+            isEnabled = !editing
+        }
+        val cost = field("Costo unitario en USD", decimal = true).apply {
+            setText(if (editing) existing?.optDouble("cost", 0.0).toString() else "")
+        }
+        val markup = field("Recargo (%)", decimal = true).apply {
+            setText(existing?.optDouble("markup", 50.0)?.toString() ?: "50")
+        }
+        val preview = TextView(this).apply { textSize = 16f; setTextColor(0xFF7A1642.toInt()) }
+
+        content.addView(label("DescripciÃ³n")); content.addView(name)
+        content.addView(label("CÃ³digo / barras")); content.addView(code)
+        content.addView(label("CategorÃ­a")); content.addView(category)
+        content.addView(button("Crear una categorÃ­a personalizada") { showAddCategoryDialog() })
+        content.addView(label("Estado de la mercancÃ­a")); content.addView(condition)
+        content.addView(label("Paca o lote")); content.addView(lot)
+        if (!editing) {
+            content.addView(label("Cantidad inicial")); content.addView(quantity)
+        } else {
+            content.addView(note("Para aumentar o reducir existencias utiliza los movimientos de inventario. No cambies la cantidad desde la ficha del producto."))
+        }
+        content.addView(label("Costo unitario en USD")); content.addView(cost)
+        content.addView(label("Recargo (%)")); content.addView(markup)
+        content.addView(preview)
+
+        content.addView(button("Calcular precio de venta") {
+            val c = numberOrNull(cost.text.toString())
+            val m = numberOrNull(markup.text.toString())
+            if (c == null || m == null || c < 0 || m < 0) {
+                toast("Introduce un costo y recargo vÃ¡lidos."); return@button
+            }
+            preview.text = "Precio calculado: ${money(c * (1 + m / 100))} USD"
+        })
+
+        content.addView(button(if (editing) "Guardar cambios" else "Guardar producto") {
+            val productName = name.text.toString().trim()
+            val productCode = code.text.toString().trim()
+            val c = numberOrNull(cost.text.toString())
+            val m = numberOrNull(markup.text.toString())
+            val initialQty = numberOrNull(quantity.text.toString()) ?: 0.0
+            if (productName.isBlank() || c == null || m == null || !c.isFinite() || !m.isFinite() || !initialQty.isFinite() || c < 0 || m < 0 || initialQty < 0 || initialQty % 1.0 != 0.0) {
+                toast("Revisa la descripciÃ³n, cantidad, costo y recargo."); return@button
+            }
+            if (productCode.isNotBlank()) {
+                for (i in 0 until products.length()) {
+                    val other = products.optJSONObject(i) ?: continue
+                    if (other.optString("code").equals(productCode, true) && other.optString("id") != existing?.optString("id")) {
+                        toast("Ese cÃ³digo ya estÃ¡ asignado a otro producto."); return@button
+                    }
+                }
+            }
+            val saved = existing ?: JSONObject().apply {
+                put("id", "PR-${System.currentTimeMillis()}")
+                put("stock", initialQty.toInt())
+                put("stockMovements", JSONArray())
+                put("createdAt", System.currentTimeMillis())
+            }
+            saved.put("name", productName)
+            saved.put("code", productCode)
+            saved.put("category", category.selectedItem.toString())
+            saved.put("condition", condition.selectedItem.toString())
+            saved.put("lot", lot.text.toString().trim())
+            saved.put("cost", c)
+            saved.put("markup", m)
+            saved.put("price", c * (1 + m / 100))
+            saved.put("updatedAt", System.currentTimeMillis())
+            if (!editing && initialQty.toInt() > 0) {
+                val movements = saved.optJSONArray("stockMovements") ?: JSONArray()
+                movements.put(JSONObject().apply {
+                    put("type", "INITIAL")
+                    put("quantity", initialQty.toInt())
+                    put("totalCost", c * initialQty)
+                    put("unitCost", c)
+                    put("lot", lot.text.toString().trim())
+                    put("timestamp", System.currentTimeMillis())
+                })
+                saved.put("stockMovements", movements)
+            }
+            if (editing) products.put(existingIndex, saved) else products.put(saved)
+            saveProducts(products)
+            logEvent(currentUser?.optString("username") ?: "", if (editing) "EditÃ³ producto $productName" else "RegistrÃ³ producto $productName con existencia inicial ${initialQty.toInt()}")
+            toast(if (editing) "Producto actualizado." else "Producto registrado.")
+            showInventory()
+        })
+        content.addView(button("Volver al inventario") { showInventory() })
+    }
+
+    private fun showInventory() {
+        val user = currentUser ?: run { showLogin(); return }
+        val admin = isStoreManager(user)
+        val canViewInventory = admin || hasPermission(user, INVENTORY)
+        val canViewPrices = admin || hasPermission(user, PRICE)
+        // Costos, mÃ¡rgenes y valoraciÃ³n financiera nunca se muestran a trabajadores.
+        val canViewCosts = admin
+        val canViewMargins = admin
+        if (!canViewInventory && !canViewPrices) {
+            toast("No tienes permiso para consultar inventario ni precios."); showHome(); return
+        }
+        baseScreen(
+            if (canViewInventory) "Inventario" else "Consulta de precios",
+            when {
+                admin -> "Vista administrativa Â· Existencias, lotes y valoraciÃ³n"
+                canViewInventory && canViewPrices -> "Vista de trabajador Â· Inventario y precios autorizados"
+                canViewInventory -> "Vista de trabajador Â· Inventario sin precios"
+                else -> "Vista de trabajador Â· Solo precios de venta"
+            }
+        )
+        val products = readProducts()
+        var totalUnits = 0
+        var totalValue = 0.0
+        for (i in 0 until products.length()) {
+            val p = products.optJSONObject(i) ?: continue
+            val stock = p.optInt("stock", 0).coerceAtLeast(0)
+            totalUnits += stock
+            totalValue += stock * p.optDouble("cost", 0.0)
+        }
+        content.addView(note("Productos registrados: ${products.length()}\nUnidades disponibles: $totalUnits" + if (canViewCosts) "\nValor del inventario a costo: ${money(totalValue)} USD" else ""))
+        if (products.length() == 0) content.addView(note("TodavÃ­a no hay productos registrados."))
+        for (i in products.length() - 1 downTo 0) {
+            val p = products.optJSONObject(i) ?: continue
+            val details = buildString {
+                append(p.optString("name")); append("\n")
+                append("CÃ³digo: ").append(p.optString("code").ifBlank { "Sin cÃ³digo" }); append("\n")
+                append(p.optString("category")).append(" Â· ").append(p.optString("condition")); append("\n")
+                if (p.optString("lot").isNotBlank()) append("Paca/lote: ${p.optString("lot")}\n")
+                append("Existencia: ${p.optInt("stock", 0)} unidades")
+                if (canViewCosts) append("\nCosto unitario: ${money(p.optDouble("cost"))} USD")
+                if (canViewMargins) append("\nRecargo: ${money(p.optDouble("markup"))}%")
+                if (canViewPrices) append("\nPrecio de venta: ${money(p.optDouble("price"))} USD")
+            }
+            content.addView(note(details))
+            val id = p.optString("id")
+            if (admin && id.isNotBlank()) {
+                content.addView(button("AÃ±adir mercancÃ­a / actualizar costo") { showAddStock(id) })
+                content.addView(button("Editar ficha del producto") { showProductForm(id) })
+                content.addView(button("Ajustar existencia") { showStockAdjustment(id) })
+            }
+        }
+        if (admin) {
+            content.addView(button("Registrar producto nuevo") { showProductForm() })
+            content.addView(button("Registrar paca y distribuir su costo") { showBatchDistribution() })
+            content.addView(button("Historial de pacas") { showBatchHistory() })
+        }
+        content.addView(button("Volver al menÃº") { showHome() })
+    }
+
+    private fun showAddStock(productId: String) {
+        if (!requireStoreManager()) return
+        val products = readProducts()
+        val index = (0 until products.length()).firstOrNull { products.optJSONObject(it)?.optString("id") == productId } ?: run { showInventory(); return }
+        val p = products.optJSONObject(index) ?: run { showInventory(); return }
+        baseScreen("Entrada de mercancÃ­a", p.optString("name"))
+        val qty = field("Cantidad de unidades recibidas", decimal = true)
+        val batchCost = field("Costo total asignado a estas unidades en USD", decimal = true)
+        val lot = field("Paca o lote de procedencia").apply { setText(p.optString("lot")) }
+        val info = note("Existencia actual: ${p.optInt("stock", 0)} unidades\nCosto promedio actual: ${money(p.optDouble("cost"))} USD")
+        content.addView(info); content.addView(label("Cantidad recibida")); content.addView(qty)
+        content.addView(label("Costo total asignado a estas unidades")); content.addView(batchCost)
+        content.addView(note("Si compraste una paca con varios tipos de artÃ­culos, primero distribuye el costo total entre los productos. AquÃ­ se registra la parte del costo que corresponde a este producto; la aplicaciÃ³n obtiene el costo unitario."))
+        content.addView(label("Paca/lote")); content.addView(lot)
+        content.addView(button("Registrar entrada y recalcular costo promedio") {
+            val q = numberOrNull(qty.text.toString())
+            val totalBatchCost = numberOrNull(batchCost.text.toString())
+            val oldQty = p.optInt("stock", 0).coerceAtLeast(0)
+            val oldCost = p.optDouble("cost", 0.0)
+            if (q == null || totalBatchCost == null || !q.isFinite() || !totalBatchCost.isFinite() || q <= 0 || q % 1.0 != 0.0 || totalBatchCost < 0) {
+                toast("La cantidad debe ser un entero mayor que cero y el costo no puede ser negativo."); return@button
+            }
+            val newQty = q.toInt()
+            val newStock = oldQty + newQty
+            val incomingUnitCost = totalBatchCost / newQty
+            val averageCost = if (newStock == 0) incomingUnitCost else ((oldQty * oldCost) + totalBatchCost) / newStock
+            p.put("stock", newStock)
+            p.put("cost", averageCost)
+            val movements = p.optJSONArray("stockMovements") ?: JSONArray()
+            movements.put(JSONObject().apply {
+                put("type", "PURCHASE")
+                put("quantity", newQty)
+                put("totalCost", totalBatchCost)
+                put("unitCost", incomingUnitCost)
+                put("lot", lot.text.toString().trim())
+                put("timestamp", System.currentTimeMillis())
+            })
+            p.put("stockMovements", movements)
+            p.put("lot", lot.text.toString().trim())
+            p.put("price", averageCost * (1 + p.optDouble("markup", 50.0) / 100))
+            p.put("updatedAt", System.currentTimeMillis())
+            saveProducts(products)
+            logEvent(currentUser?.optString("username") ?: "", "Entrada de $newQty unidades de ${p.optString("name")}; costo promedio ${money(averageCost)} USD")
+            toast("Entrada registrada. Costo promedio actualizado.")
+            showInventory()
+        })
+        content.addView(button("Cancelar") { showInventory() })
+    }
+
+
+    private fun showBatchDistribution() {
+        if (!requireStoreManager()) return
+        val products = readProducts()
+        if (products.length() == 0) {
+            toast("Primero registra los productos que contiene la paca.")
+            showProductForm()
+            return
+        }
+        baseScreen("Registrar paca y distribuir costo", "El costo total se reparte segÃºn el valor relativo de los artÃ­culos. Si dejas el valor estimado en cero, se distribuye por unidades.")
+        val lot = field("CÃ³digo o nombre de la paca")
+        val totalCost = field("Costo total de compra de la paca en USD", decimal = true)
+        val transport = field("Transporte y otros costos adicionales en USD (opcional)", decimal = true).apply { setText("0") }
+        content.addView(label("IdentificaciÃ³n de la paca")); content.addView(lot)
+        content.addView(label("Costo de compra")); content.addView(totalCost)
+        content.addView(label("Costos adicionales")); content.addView(transport)
+        content.addView(note("Para cada producto indica cuÃ¡ntas unidades llegaron. El valor estimado unitario sirve para repartir proporcionalmente el costo: por ejemplo, un abrigo puede recibir mÃ¡s costo que una media. No es el precio de venta."))
+        data class Allocation(val product: JSONObject, val qty: EditText, val value: EditText)
+        val rows = mutableListOf<Allocation>()
+        for (i in 0 until products.length()) {
+            val product = products.optJSONObject(i) ?: continue
+            val rowTitle = label("${product.optString("name")} Â· ${product.optString("category")}")
+            val qty = field("Unidades recibidas", decimal = true).apply { setText("0") }
+            val value = field("Valor relativo estimado por unidad en USD", decimal = true).apply { setText("0") }
+            content.addView(rowTitle); content.addView(qty); content.addView(value)
+            rows.add(Allocation(product, qty, value))
+        }
+        content.addView(button("Distribuir costo y guardar paca") {
+            val lotId = lot.text.toString().trim()
+            val purchase = numberOrNull(totalCost.text.toString())
+            val extra = numberOrNull(transport.text.toString()) ?: 0.0
+            if (lotId.isBlank() || purchase == null || purchase <= 0.0 || extra < 0.0) {
+                toast("Indica el nombre de la paca y un costo de compra vÃ¡lido."); return@button
+            }
+            val parsed = rows.mapNotNull { r ->
+                val q = numberOrNull(r.qty.text.toString()) ?: 0.0
+                val v = numberOrNull(r.value.text.toString()) ?: 0.0
+                if (q < 0 || q % 1.0 != 0.0 || v < 0) null else Triple(r, q.toInt(), v)
+            }
+            if (parsed.size != rows.size || parsed.none { it.second > 0 } || parsed.any { it.second > 0 && it.third < 0 }) {
+                toast("Revisa cantidades y valores estimados. Debe existir al menos un artÃ­culo."); return@button
+            }
+            val totalUnits = parsed.sumOf { it.second }
+            val total = purchase + extra
+            // No mezclar valores relativos con unidades: usar un mÃ©todo uniforme.
+            val activeValues = parsed.filter { it.second > 0 }.map { it.third }
+            val hasRelativeValues = activeValues.any { it > 0.0 }
+            if (hasRelativeValues && activeValues.any { it <= 0.0 }) {
+                toast("Para repartir por valor, introduce un valor estimado positivo en cada producto con unidades. Si no los conoces, deja todos en cero para repartir por unidades."); return@button
+            }
+            val weights = parsed.map { (_, q, v) ->
+                if (q == 0) 0.0 else if (hasRelativeValues) q * v else q.toDouble()
+            }
+            val weightSum = weights.sum()
+            if (weightSum <= 0.0) { toast("No se pudo calcular la distribuciÃ³n."); return@button }
+            val batchId = "PAC-${System.currentTimeMillis()}"
+            val allocations = JSONArray()
+            parsed.forEachIndexed { idx, (r, q, _) ->
+                if (q <= 0) return@forEachIndexed
+                val product = r.product
+                val allocatedCost = total * weights[idx] / weightSum
+                val incomingUnit = allocatedCost / q
+                val oldQty = product.optInt("stock", 0).coerceAtLeast(0)
+                val oldCost = product.optDouble("cost", 0.0).coerceAtLeast(0.0)
+                val newQty = oldQty + q
+                val average = ((oldQty * oldCost) + allocatedCost) / newQty
+                product.put("stock", newQty); product.put("cost", average)
+                product.put("price", average * (1 + product.optDouble("markup", 50.0) / 100.0))
+                product.put("lot", lotId); product.put("updatedAt", System.currentTimeMillis())
+                val movements = product.optJSONArray("stockMovements") ?: JSONArray()
+                movements.put(JSONObject().apply {
+                    put("type", "BATCH_PURCHASE"); put("batchId", batchId); put("quantity", q)
+                    put("totalCost", allocatedCost); put("unitCost", incomingUnit); put("lot", lotId)
+                    put("timestamp", System.currentTimeMillis())
+                })
+                product.put("stockMovements", movements)
+                allocations.put(JSONObject().apply {
+                    put("productId", product.optString("id")); put("productName", product.optString("name"))
+                    put("quantity", q); put("allocatedCost", allocatedCost); put("unitCost", incomingUnit)
+                })
+            }
+            saveProducts(products)
+            val batches = try { JSONArray(prefs.getString(BATCHES_KEY, "[]")) } catch (_: Exception) { JSONArray() }
+            batches.put(JSONObject().apply {
+                put("id", batchId); put("lot", lotId); put("purchaseCost", purchase); put("extraCost", extra)
+                put("totalCost", total); put("totalUnits", totalUnits); put("allocations", allocations)
+                put("timestamp", System.currentTimeMillis()); put("createdBy", currentUser?.optString("username") ?: "")
+                put("allocationMethod", "VALOR_RELATIVO_O_UNIDADES")
+            })
+            prefs.edit().putString(BATCHES_KEY, batches.toString()).apply()
+            logEvent(currentUser?.optString("username") ?: "", "RegistrÃ³ paca $lotId por ${money(total)} USD y distribuyÃ³ costo entre $totalUnits unidades")
+            toast("Paca guardada. Costo distribuido y promedios actualizados.")
+            showInventory()
+        })
+        content.addView(button("Cancelar") { showInventory() })
+    }
+
+    private fun showBatchHistory() {
+        if (!requireStoreManager()) return
+        baseScreen("Historial de pacas", "Costos y distribuciÃ³n registrados por la administradora.")
+        val batches = try { JSONArray(prefs.getString(BATCHES_KEY, "[]")) } catch (_: Exception) { JSONArray() }
+        if (batches.length() == 0) content.addView(note("TodavÃ­a no hay pacas registradas con distribuciÃ³n automÃ¡tica."))
+        for (i in batches.length() - 1 downTo 0) {
+            val b = batches.optJSONObject(i) ?: continue
+            val date = SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(b.optLong("timestamp")))
+            val details = StringBuilder("Paca: ${b.optString("lot")}\nFecha: $date\nCosto de compra: ${money(b.optDouble("purchaseCost"))} USD\nCostos adicionales: ${money(b.optDouble("extraCost"))} USD\nCosto total distribuido: ${money(b.optDouble("totalCost"))} USD\nUnidades: ${b.optInt("totalUnits")}\n\nDistribuciÃ³n:")
+            val allocations = b.optJSONArray("allocations") ?: JSONArray()
+            for (j in 0 until allocations.length()) {
+                val a = allocations.optJSONObject(j) ?: continue
+                details.append("\nâ¢ ${a.optString("productName")}: ${a.optInt("quantity")} unidades Â· ${money(a.optDouble("allocatedCost"))} USD Â· ${money(a.optDouble("unitCost"))} USD/unidad")
+            }
+            content.addView(note(details.toString()))
+        }
+        content.addView(button("Volver al inventario") { showInventory() })
+    }
+
+    private fun showStockAdjustment(productId: String) {
+        if (!requireStoreManager()) return
+        val products = readProducts()
+        val index = (0 until products.length()).firstOrNull { products.optJSONObject(it)?.optString("id") == productId } ?: run { showInventory(); return }
+        val p = products.optJSONObject(index) ?: run { showInventory(); return }
+        baseScreen("Ajustar existencia", p.optString("name"))
+        content.addView(note("Existencia actual: ${p.optInt("stock", 0)} unidades. Usa este ajuste para pÃ©rdidas, daÃ±os, conteos fÃ­sicos o correcciones justificadas."))
+        val newQty = field("Nueva cantidad real", decimal = true).apply { setText(p.optInt("stock", 0).toString()) }
+        val reason = field("Motivo obligatorio del ajuste")
+        content.addView(label("Cantidad comprobada")); content.addView(newQty)
+        content.addView(label("Motivo")); content.addView(reason)
+        content.addView(button("Guardar ajuste") {
+            val q = numberOrNull(newQty.text.toString())
+            val why = reason.text.toString().trim()
+            if (q == null || q < 0 || q % 1.0 != 0.0 || why.isBlank()) {
+                toast("Introduce una cantidad entera vÃ¡lida y explica el motivo."); return@button
+            }
+            val old = p.optInt("stock", 0)
+            p.put("stock", q.toInt()); p.put("updatedAt", System.currentTimeMillis())
+            saveProducts(products)
+            logEvent(currentUser?.optString("username") ?: "", "AjustÃ³ existencia de ${p.optString("name")}: $old a ${q.toInt()}. Motivo: $why")
+            toast("Ajuste guardado y registrado.")
+            showInventory()
+        })
+        content.addView(button("Cancelar") { showInventory() })
+    }
+
+    private fun allProductCategories(): List<String> = categories + readCustomCategories()
+
+    private fun readCustomCategories(): List<String> = try {
+        val array = JSONArray(prefs.getString(CUSTOM_CATEGORIES_KEY, "[]"))
+        (0 until array.length()).map { array.optString(it) }.filter { it.isNotBlank() }
+    } catch (_: Exception) { emptyList() }
+
+    private fun showAddCategoryDialog() {
+        if (!requireStoreManager()) return
+        val input = field("Nombre de la nueva categorÃ­a")
+        AlertDialog.Builder(this)
+            .setTitle("CategorÃ­a personalizada")
+            .setMessage("Ejemplos: Medias, SÃ¡banas, Abrigos.")
+            .setView(input)
+            .setPositiveButton("Guardar") { _, _ ->
+                val value = input.text.toString().trim()
+                if (value.isBlank()) { toast("Escribe un nombre."); return@setPositiveButton }
+                if (allProductCategories().any { it.equals(value, true) }) { toast("Esa categorÃ­a ya existe."); return@setPositiveButton }
+                val values = JSONArray()
+                readCustomCategories().forEach { values.put(it) }
+                values.put(value)
+                prefs.edit().putString(CUSTOM_CATEGORIES_KEY, values.toString()).apply()
+                logEvent(currentUser?.optString("username") ?: "", "CreÃ³ categorÃ­a de producto: $value")
+                toast("CategorÃ­a aÃ±adida. SelecciÃ³nala al registrar el producto.")
+            }
+            .setNegativeButton("Cancelar", null)
+            .show()
+    }
+
+    // --------------------------------------------------
+    // REGISTRO DE ACCESOS
+    // --------------------------------------------------
+
+    private fun showAccessLog() {
+        if (!requireStoreManager()) return
+
+        baseScreen(
+            "Registro de accesos",
+            "Actividad registrada en este telÃ©fono"
+        )
+
+        val logs = readLogs()
+
+        if (logs.length() == 0) {
+            content.addView(note("TodavÃ­a no hay actividad registrada."))
+        }
+
+        for (i in logs.length() - 1 downTo 0) {
+            val item = logs.optJSONObject(i) ?: continue
+
+            content.addView(note(
+                "${item.optString("time")}\n" +
+                "${item.optString("username")} Â· ${item.optString("action")}"
+            ))
+        }
+
+        content.addView(button("Volver al menÃº") {
+            showHome()
+        })
+    }
+
+    // --------------------------------------------------
+    // SEGURIDAD Y ALMACENAMIENTO
+    // --------------------------------------------------
+
+    private fun makeUser(
+        username: String,
+        display: String,
+        role: String,
+        password: String,
+        permissions: JSONArray
+    ): JSONObject {
+        val salt = ByteArray(16).also {
+            SecureRandom().nextBytes(it)
+        }
+
+        return JSONObject().apply {
+            put("username", username)
+            put("displayName", display)
+            put("role", role)
+            put("salt", salt.joinToString("") { b -> "%02x".format(b) })
+            put("passwordHash", hashPassword(password, salt))
+            put("active", true)
+            put("permissions", permissions)
+            put("createdAt", System.currentTimeMillis())
+        }
+    }
+
+    private fun hashPassword(password: String, salt: ByteArray): String {
+        val spec = PBEKeySpec(
+            password.toCharArray(),
+            salt,
+            ITERATIONS,
+            256
+        )
+
+        return try {
+            SecretKeyFactory
+                .getInstance("PBKDF2WithHmacSHA256")
+                .generateSecret(spec)
+                .encoded
+                .joinToString("") { b -> "%02x".format(b) }
+        } finally {
+            spec.clearPassword()
+        }
+    }
+
+    private fun verifyPassword(
+        password: String,
+        saltHex: String,
+        expected: String
+    ): Boolean = try {
+        val salt = saltHex.chunked(2)
+            .map { it.toInt(16).toByte() }
+            .toByteArray()
+
+        val actual = hashPassword(password, salt)
+
+        MessageDigest.isEqual(
+            actual.toByteArray(),
+            expected.toByteArray()
+        )
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun readUsers(): JSONArray =
+        try {
+            JSONArray(prefs.getString(USERS_KEY, "[]"))
+        } catch (_: Exception) {
+            JSONArray()
+        }
+
+    private fun saveUsers(users: JSONArray) {
+        prefs.edit()
+            .putString(USERS_KEY, users.toString())
+            .apply()
+    }
+
+    private fun readProducts(): JSONArray = try {
+        val products = JSONArray(prefs.getString(PRODUCTS_KEY, "[]"))
+        var migrated = false
+        for (i in 0 until products.length()) {
+            val product = products.optJSONObject(i) ?: continue
+            if (product.optString("id").isBlank()) {
+                product.put("id", "PR-LEGACY-$i-${product.optLong("createdAt", 0L)}")
+                migrated = true
+            }
+            if (!product.has("stock")) {
+                // Los productos antiguos no tenÃ­an control de unidades: no se inventa una existencia.
+                product.put("stock", 0)
+                migrated = true
+            }
+            if (!product.has("code")) { product.put("code", ""); migrated = true }
+            if (!product.has("lot")) { product.put("lot", ""); migrated = true }
+            if (!product.has("stockMovements")) { product.put("stockMovements", JSONArray()); migrated = true }
+        }
+        if (migrated) saveProducts(products)
+        products
+    } catch (_: Exception) {
+        JSONArray()
+    }
+
+    private fun saveProducts(products: JSONArray) {
+        prefs.edit().putString(PRODUCTS_KEY, products.toString()).apply()
+    }
+
+    private fun readLogs(): JSONArray =
+        try {
+            JSONArray(prefs.getString(LOG_KEY, "[]"))
+        } catch (_: Exception) {
+            JSONArray()
+        }
+
+    private fun replaceUser(users: JSONArray, updated: JSONObject) {
+        for (i in 0 until users.length()) {
+            if (
+                users.optJSONObject(i)?.optString("username")
+                    ?.equals(updated.optString("username"), true) == true
+            ) {
+                users.put(i, updated)
+                return
+            }
+        }
+    }
+
+    private fun hasPermission(
+        user: JSONObject,
+        permission: String
+    ): Boolean {
+        if (isStoreManager(user)) return true
+        if (permission == COSTS || permission == EXPENSES || permission == INVESTMENTS ||
+            permission == MARGINS || permission == PROFITS || permission == CASH ||
+            permission == EMPLOYEES || permission == BACKUPS || permission == ACCESS_LOG ||
+            permission == PRODUCT_CREATE) return false
+        return contains(user.optJSONArray("permissions") ?: JSONArray(), permission)
+    }
+
+    private fun isTemporaryDelegateActive(user: JSONObject): Boolean {
+        return user.optString("role") == WORKER &&
+            user.optBoolean("active", true) &&
+            user.optLong("temporaryAdminUntil", 0L) > System.currentTimeMillis()
+    }
+
+    private fun isStoreManager(user: JSONObject): Boolean =
+        user.optString("role") == ADMIN || isTemporaryDelegateActive(user)
+
+    private fun expireDelegationIfNeeded(user: JSONObject) {
+        val expiry = user.optLong("temporaryAdminUntil", 0L)
+        if (user.optString("role") == WORKER && expiry > 0L && expiry <= System.currentTimeMillis()) {
+            user.put("temporaryAdminUntil", 0L)
+            val users = readUsers(); replaceUser(users, user); saveUsers(users)
+            logEvent(user.optString("username"), "FinalizÃ³ automÃ¡ticamente la delegaciÃ³n temporal de administraciÃ³n")
+        }
+    }
+
+    private fun requireStoreManager(): Boolean {
+        val user = currentUser
+        if (user != null) expireDelegationIfNeeded(user)
+        val ok = user != null && isStoreManager(user)
+        if (!ok) toast("Esta funciÃ³n requiere autorizaciÃ³n administrativa vigente.")
+        return ok
+    }
+
+    private fun formatDateTime(timestamp: Long): String =
+        SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(Date(timestamp))
+
+    private fun contains(array: JSONArray, value: String): Boolean {
+        for (i in 0 until array.length()) {
+            if (array.optString(i) == value) return true
+        }
+        return false
+    }
+
+    private fun requireAdmin(): Boolean {
+        val ok = currentUser?.optString("role") == ADMIN
+
+        if (!ok) {
+            toast("Esta funciÃ³n estÃ¡ reservada a la administradora.")
+        }
+
+        return ok
+    }
+
+    private fun lockKey(username: String): String {
+        // SHA-256 evita colisiones sencillas entre nombres de usuario distintos.
+        val normalized = username.trim().lowercase(Locale.ROOT)
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(normalized.toByteArray(Charsets.UTF_8))
+        val suffix = digest.joinToString("") { b -> "%02x".format(b) }
+        return "login_lock_$suffix"
+    }
+
+    private fun logEvent(username: String, action: String) {
+        val logs = readLogs()
+
+        logs.put(JSONObject().apply {
+            put("username", username)
+            put("action", action)
+            put(
+                "time",
+                SimpleDateFormat(
+                    "yyyy-MM-dd HH:mm:ss",
+                    Locale.getDefault()
+                ).format(Date())
+            )
+        })
+
+        while (logs.length() > 500) {
+            logs.remove(0)
+        }
+
+        prefs.edit()
+            .putString(LOG_KEY, logs.toString())
+            .apply()
+    }
+
+    private fun spinner(items: List<String>) = Spinner(this).apply {
+        adapter = ArrayAdapter(
+            this@MainActivity,
+            android.R.layout.simple_spinner_dropdown_item,
+            items
+        )
+    }
+
+    private fun numberOrNull(value: String): Double? =
+        value.trim().replace(',', '.').toDoubleOrNull()
+
+    private fun money(value: Double): String =
+        NumberFormat.getNumberInstance(Locale.US).apply {
+            minimumFractionDigits = 2
+            maximumFractionDigits = 2
+        }.format(value)
+}
